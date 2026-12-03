@@ -1589,6 +1589,21 @@ impl Overlay {
                 )),
             ))
             .child(divider(&p))
+            .child(section("Показатели", &p))
+            .children(rewind_config::StatsItem::ALL.iter().copied().map(|item| {
+                setting_row(&p)
+                    .child(label(item.title().to_owned(), p.text).flex_1())
+                    .child(
+                        Toggle::new(
+                            ("stats-item", item as usize),
+                            interface.stats_items.shows(item),
+                        )
+                        .on_click(change(&state, move |settings| {
+                            settings.interface.stats_items.toggle(item)
+                        })),
+                    )
+            }))
+            .child(divider(&p))
             .child(section("Индикаторы состояния", &p))
             .child(selector_row(
                 "Запись",

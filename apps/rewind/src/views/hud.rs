@@ -5,7 +5,13 @@ use gpui::{
     prelude::*, px, relative,
 };
 
-use rewind_config::{Corner, FontColor, Interface, MicMode, OverlayPart, StatsLayout};
+use rewind_config::{
+    Corner, FontColor, Interface, MicMode, OverlayPart, StatsItem, StatsItems, StatsLayout,
+};
+use rewind_capture::Stats;
+
+use crate::platform::frames::Frames;
+use crate::platform::sensors::{Limit, Reading};
 
 use crate::assets::{Icon, icon};
 use crate::gallery::format_duration;
@@ -56,8 +62,168 @@ struct Shown {
     recording: Option<u64>,
     replay: bool,
     mic: Option<bool>,
-    stats: Option<(u32, Option<u32>)>,
+    stats: Option<StatsShown>,
     interface: Interface,
+}
+
+fn gigabytes(megabytes: u32) -> String {
+    format!("{:.1}", f64::from(megabytes) / 1024.0)
+}
+
+fn megabits(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 * 8.0 / 1_000_000.0)
+}
+
+fn clock_time(seconds: u64) -> String {
+    format!(
+        "{}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+pub struct Readout<'a> {
+    pub stats: &'a Stats,
+    pub encoding: bool,
+    pub sensors: &'a Reading,
+    pub frames: Option<&'a Frames>,
+    pub clock: (u16, u16),
+    pub session: u64,
+}
+
+pub fn stat_entries(items: &StatsItems, readout: &Readout) -> Vec<(&'static str, String)> {
+    let Readout {
+        stats,
+        sensors,
+        frames,
+        ..
+    } = readout;
+    StatsItem::ALL
+        .iter()
+        .filter(|item| items.shows(**item))
+        .filter_map(|item| {
+            Some(match item {
+                StatsItem::Fps => ("FPS", stats.display_fps.to_string()),
+                StatsItem::Recording => (
+                    "REC",
+                    readout
+                        .encoding
+                        .then(|| format!("{} к/с", stats.encoded_fps))?,
+                ),
+                StatsItem::FrameTime => {
+                    let frames = frames.as_ref()?;
+                    ("GAME", format!("{} к/с · {:.1} мс", frames.fps, frames.frame_ms))
+                }
+                StatsItem::Low1 => ("1%", frames.as_ref()?.low_1?.to_string()),
+                StatsItem::Low01 => ("0.1%", frames.as_ref()?.low_01?.to_string()),
+                StatsItem::FrameGraph => return None,
+                StatsItem::GpuLoad => ("GPU", format!("{}%", sensors.gpu_load?)),
+                StatsItem::GpuTemperature => ("TEMP", format!("{}°C", sensors.gpu_temperature?)),
+                StatsItem::GpuMemory => {
+                    let (used, total) = sensors.gpu_memory_mb?;
+                    (
+                        "VRAM",
+                        format!("{}/{} ГБ", gigabytes(used), gigabytes(total)),
+                    )
+                }
+                StatsItem::GpuClock => ("CLK", format!("{} МГц", sensors.gpu_clock_mhz?)),
+                StatsItem::GpuMemoryClock => {
+                    ("MCLK", format!("{} МГц", sensors.gpu_memory_clock_mhz?))
+                }
+                StatsItem::GpuEncoder => ("ENC", format!("{}%", sensors.gpu_encoder?)),
+                StatsItem::GpuLimit => (
+                    "LIMIT",
+                    match sensors.gpu_limit? {
+                        Limit::Nothing => "нет",
+                        Limit::Heat => "перегрев",
+                        Limit::Power => "мощность",
+                    }
+                    .to_owned(),
+                ),
+                StatsItem::GpuFan => ("FAN", format!("{}%", sensors.gpu_fan?)),
+                StatsItem::GpuPower => ("PWR", format!("{} Вт", sensors.gpu_power_watts?)),
+                StatsItem::CpuLoad => ("CPU", format!("{}%", sensors.cpu_load?)),
+                StatsItem::CpuBusiestCore => ("CORE", format!("{}%", sensors.cpu_busiest_core?)),
+                StatsItem::CpuClock => (
+                    "FREQ",
+                    format!("{:.2} ГГц", f64::from(sensors.cpu_clock_mhz?) / 1000.0),
+                ),
+                StatsItem::Memory => {
+                    let (used, total) = sensors.memory_mb?;
+                    ("RAM", format!("{}/{} ГБ", gigabytes(used), gigabytes(total)))
+                }
+                StatsItem::Network => {
+                    let (down, up) = sensors.network_bytes?;
+                    (
+                        "NET",
+                        format!("↓{} ↑{} Мбит/с", megabits(down), megabits(up)),
+                    )
+                }
+                StatsItem::Buffer => (
+                    "BUF",
+                    readout
+                        .encoding
+                        .then(|| format!("{} с", stats.buffered.as_secs()))?,
+                ),
+                StatsItem::Dropped => (
+                    "DROP",
+                    readout.encoding.then(|| stats.dropped.to_string())?,
+                ),
+                StatsItem::Disk => ("DISK", format!("{} ГБ", sensors.disk_free_gb?)),
+                StatsItem::Battery => ("BAT", format!("{}%", sensors.battery?)),
+                StatsItem::Clock => (
+                    "TIME",
+                    format!("{}:{:02}", readout.clock.0, readout.clock.1),
+                ),
+                StatsItem::Session => ("UP", clock_time(readout.session)),
+            })
+        })
+        .collect()
+}
+
+fn local_clock() -> (u16, u16) {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (now.wHour, now.wMinute)
+}
+
+type StatsShown = (Vec<(&'static str, String)>, Vec<f32>);
+
+fn stats_of(rewind: &Rewind) -> Option<StatsShown> {
+    let interface = &rewind.settings.interface;
+    if !rewind.settings.stats_visible || interface.stats_corner == Corner::Off {
+        return None;
+    }
+    let entries = stat_entries(
+        &interface.stats_items,
+        &Readout {
+            stats: &rewind.stats,
+            encoding: rewind.replay_enabled() || rewind.is_recording(),
+            sensors: &rewind.sensors,
+            frames: rewind.frames.as_ref(),
+            clock: local_clock(),
+            session: rewind.started.elapsed().as_secs(),
+        },
+    );
+    let graph = interface
+        .stats_items
+        .shows(StatsItem::FrameGraph)
+        .then(|| rewind.frames.as_ref().map(|frames| frames.graph.clone()))
+        .flatten()
+        .unwrap_or_default();
+    (!entries.is_empty() || !graph.is_empty()).then_some((entries, graph))
+}
+
+const GRAPH_HEIGHT: f32 = 36.0;
+const GRAPH_BAR: f32 = 2.0;
+const GRAPH_FLOOR_MS: f32 = 1000.0 / 30.0;
+
+pub fn bar_heights(graph: &[f32]) -> Vec<f32> {
+    let ceiling = graph.iter().copied().fold(GRAPH_FLOOR_MS, f32::max);
+    graph
+        .iter()
+        .map(|frame| (frame / ceiling).clamp(0.03, 1.0) * GRAPH_HEIGHT)
+        .collect()
 }
 
 impl Shown {
@@ -68,14 +234,7 @@ impl Shown {
         } else {
             Vec::new()
         };
-        let stats =
-            (rewind.settings.stats_visible && interface.stats_corner != Corner::Off).then(|| {
-                let encoding = rewind.replay_enabled() || rewind.is_recording();
-                (
-                    rewind.stats.display_fps,
-                    encoding.then_some(rewind.stats.encoded_fps),
-                )
-            });
+        let stats = stats_of(rewind);
         Self {
             toasts,
             recording: rewind.recording.map(|elapsed| elapsed.as_secs()),
@@ -352,26 +511,28 @@ impl Hud {
 
     fn stats(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
         let rewind = self.state.read(cx);
-        if !rewind.settings.stats_visible {
-            return None;
-        }
         let interface = &rewind.settings.interface;
-        if interface.stats_corner == Corner::Off {
-            return None;
-        }
-        let stats = rewind.stats;
         let color = font_color(interface.stats_font_color, p);
-        let entry = |name: &str, value: String| {
+        let (entries, graph) = stats_of(rewind)?;
+        let entries = entries.into_iter().map(|(name, value)| {
             div()
                 .flex()
                 .gap(px(6.0))
-                .child(div().text_color(p.stats_label).child(name.to_owned()))
+                .child(div().text_color(p.stats_label).child(name))
                 .child(div().text_color(color).child(value))
-        };
-        let mut entries = vec![entry("FPS", stats.display_fps.to_string())];
-        if rewind.replay_enabled() || rewind.is_recording() {
-            entries.push(entry("REC", format!("{} к/с", stats.encoded_fps)));
-        }
+        });
+        let bars = (!graph.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .h(px(GRAPH_HEIGHT))
+                .children(
+                    bar_heights(&graph)
+                        .into_iter()
+                        .map(|height| div().w(px(GRAPH_BAR)).h(px(height)).bg(color)),
+                )
+        });
         let content = div()
             .flex()
             .when(interface.stats_layout == StatsLayout::Column, |content| {
@@ -385,7 +546,8 @@ impl Hud {
                 f32::from(interface.stats_opacity) / 100.0,
             ))
             .text_size(px(interface.stats_font_size.pixels()))
-            .children(entries);
+            .children(entries)
+            .children(bars);
         let horizontal = spaced(f32::from(interface.stats_x) / 100.0, content, false);
         Some(
             div()
@@ -452,7 +614,7 @@ mod tests {
             recording: Some(3),
             replay: true,
             mic: Some(true),
-            stats: Some((60, None)),
+            stats: Some((vec![("FPS", "60".to_owned())], Vec::new())),
             interface: Interface::default(),
         };
         let toasts = all.clone().only(OverlayPart::Notifications);
@@ -474,6 +636,67 @@ mod tests {
         let (slide, wipe) = phases(0.7);
         assert!(slide == 1.0 && wipe > 0.0 && wipe < 1.0);
         assert_eq!(phases(1.0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn only_the_chosen_and_available_values_are_listed() {
+        let stats = Stats {
+            display_fps: 144,
+            encoded_fps: 60,
+            ..Stats::default()
+        };
+        let sensors = Reading {
+            gpu_load: Some(97),
+            gpu_temperature: Some(71),
+            network_bytes: Some((1_250_000, 125_000)),
+            ..Reading::default()
+        };
+        let frames = Frames {
+            fps: 143,
+            frame_ms: 7.0,
+            low_1: Some(101),
+            low_01: None,
+            graph: vec![7.0; 4],
+        };
+        let items = StatsItems {
+            shown: vec![
+                StatsItem::Network,
+                StatsItem::Fps,
+                StatsItem::Recording,
+                StatsItem::Low1,
+                StatsItem::Low01,
+                StatsItem::GpuLoad,
+                StatsItem::GpuFan,
+                StatsItem::Session,
+            ],
+        };
+        let readout = Readout {
+            stats: &stats,
+            encoding: false,
+            sensors: &sensors,
+            frames: Some(&frames),
+            clock: (9, 5),
+            session: 3725,
+        };
+        assert_eq!(
+            stat_entries(&items, &readout),
+            vec![
+                ("FPS", "144".to_owned()),
+                ("1%", "101".to_owned()),
+                ("GPU", "97%".to_owned()),
+                ("NET", "↓10.0 ↑1.0 Мбит/с".to_owned()),
+                ("UP", "1:02:05".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_graph_is_scaled_to_its_slowest_frame() {
+        let heights = bar_heights(&[10.0, 100.0, 50.0]);
+        assert_eq!(heights[1], GRAPH_HEIGHT);
+        assert_eq!(heights[2], GRAPH_HEIGHT / 2.0);
+        let smooth = bar_heights(&[1000.0 / 144.0]);
+        assert!(smooth[0] < GRAPH_HEIGHT / 3.0);
     }
 
     #[test]

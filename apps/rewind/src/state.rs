@@ -244,6 +244,10 @@ pub struct Rewind {
     pub gallery_generation: u64,
     pub toasts: Vec<Toast>,
     pub stats: Stats,
+    pub sensors: platform::sensors::Reading,
+    pub frames: Option<platform::frames::Frames>,
+    pub started: std::time::Instant,
+    sensor_watch: platform::sensors::Sensors,
     pub recording: Option<Duration>,
     recording_toast: Option<u64>,
     replay_toast: Option<u64>,
@@ -412,6 +416,10 @@ impl Rewind {
             microphones: Vec::new(),
             toasts: Vec::new(),
             stats: Stats::default(),
+            sensors: platform::sensors::Reading::default(),
+            frames: None,
+            started: std::time::Instant::now(),
+            sensor_watch: platform::sensors::Sensors::start(),
             recording: None,
             recording_toast: None,
             replay_toast: None,
@@ -496,7 +504,27 @@ impl Rewind {
         .detach();
     }
 
+    fn read_sensors(&mut self, cx: &mut Context<Self>) {
+        let interface = &self.settings.interface;
+        let shown =
+            self.settings.stats_visible && interface.stats_corner != rewind_config::Corner::Off;
+        let wanted = shown && interface.stats_items.needs_sensors();
+        let frames = shown && interface.stats_items.needs_frames();
+        self.sensor_watch
+            .want(wanted, frames, &self.settings.files.gallery);
+        self.sensors = if wanted {
+            self.sensor_watch.reading()
+        } else {
+            platform::sensors::Reading::default()
+        };
+        self.frames = frames.then(platform::frames::read).flatten();
+        if shown {
+            cx.notify();
+        }
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.read_sensors(cx);
         let Some(recorder) = &self.recorder else {
             return;
         };
@@ -990,7 +1018,12 @@ impl Rewind {
                 rewind_capture::remember_application();
                 cx.emit(UiEvent::ShowOverlay)
             }
-            Signal::Quit => cx.quit(),
+            Signal::Quit => {
+                self.sensor_watch
+                    .want(false, false, &self.settings.files.gallery);
+                platform::frames::want(false);
+                cx.quit()
+            }
         }
     }
 

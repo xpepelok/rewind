@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::Window;
@@ -179,7 +180,7 @@ fn without_border(hwnd: HWND) {
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
     };
     let none = DWMWA_COLOR_NONE;
-    let _ = unsafe {
+    let removed = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -187,6 +188,20 @@ fn without_border(hwnd: HWND) {
             size_of::<u32>() as u32,
         )
     };
+    let mut rect = Extent::default();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) };
+    trace!(
+        AREA,
+        "window {:#x} of class {:?}, system border removed {removed:?}, style {:#x}, extended style {:#x}, placed at {},{} to {},{}",
+        hwnd.0 as isize,
+        class_of(hwnd),
+        unsafe { GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE) },
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) },
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom
+    );
 }
 
 pub fn prepare_overlay(window: &Window, captured: bool) {
@@ -223,6 +238,7 @@ pub fn show_overlay(window: &mut Window) {
     window.activate_window();
     if let (Some(game), Some(overlay)) = (game, hwnd(window)) {
         *COVERED_GAME.lock() = Some(game.0 as isize);
+        *LAST_GAME.lock() = Some(game.0 as isize);
         keep_open(game, overlay);
     }
 }
@@ -233,6 +249,13 @@ const GAME_POLL: Duration = Duration::from_millis(15);
 const AREA: &str = "window";
 
 static COVERED_GAME: Mutex<Option<isize>> = Mutex::new(None);
+static LAST_GAME: Mutex<Option<isize>> = Mutex::new(None);
+static WATCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn in_front() -> bool {
+    let focused = unsafe { GetForegroundWindow() };
+    !focused.is_invalid() && ours(focused)
+}
 
 fn ours(window: HWND) -> bool {
     let mut process = 0u32;
@@ -267,30 +290,34 @@ const fn covers(window: Extent, screen: Extent) -> bool {
 
 fn fullscreen_game() -> Option<HWND> {
     let window = unsafe { GetForegroundWindow() };
-    let game = !window.is_invalid()
-        && !ours(window)
-        && !unsafe { IsIconic(window) }.as_bool()
-        && fills_its_screen(window)
-        && !SHELL_CLASSES.contains(&class_of(window).as_str());
+    if window.is_invalid() || ours(window) {
+        return None;
+    }
+    let known = *LAST_GAME.lock() == Some(window.0 as isize);
+    let game = known
+        || !unsafe { IsIconic(window) }.as_bool()
+            && fills_its_screen(window)
+            && !SHELL_CLASSES.contains(&class_of(window).as_str());
     game.then_some(window)
 }
 
 fn focus(target: HWND) -> bool {
     let focused = || unsafe { GetForegroundWindow() } == target;
-    if unsafe { SetForegroundWindow(target) }.as_bool() && focused() {
+    if unsafe { SetForegroundWindow(target) }.as_bool() {
         return true;
     }
     let holder = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
     let caller = unsafe { GetCurrentThreadId() };
     let _ = unsafe { AttachThreadInput(caller, holder, true) };
-    let _ = unsafe { SetForegroundWindow(target) };
+    let accepted = unsafe { SetForegroundWindow(target) }.as_bool();
     let _ = unsafe { AttachThreadInput(caller, holder, false) };
-    focused()
+    accepted || focused()
 }
 
 fn keep_open(game: HWND, overlay: HWND) {
     let handle = game.0 as isize;
     let above = overlay.0 as isize;
+    let watch = WATCH.fetch_add(1, Ordering::AcqRel) + 1;
     trace!(
         AREA,
         "a full screen window {handle:#x} of class {:?} is under the overlay, keeping it open",
@@ -302,7 +329,7 @@ fn keep_open(game: HWND, overlay: HWND) {
             let game = HWND(handle as *mut core::ffi::c_void);
             let overlay = HWND(above as *mut core::ffi::c_void);
             let started = Instant::now();
-            while started.elapsed() < GAME_WATCH {
+            while started.elapsed() < GAME_WATCH && WATCH.load(Ordering::Acquire) == watch {
                 if unsafe { IsIconic(game) }.as_bool() {
                     let _ = unsafe { ShowWindow(game, SW_SHOWNOACTIVATE) };
                     let _ = unsafe {
@@ -331,7 +358,8 @@ fn keep_open(game: HWND, overlay: HWND) {
         .ok();
 }
 
-fn return_to_game() {
+pub fn return_to_game() {
+    WATCH.fetch_add(1, Ordering::AcqRel);
     let Some(handle) = COVERED_GAME.lock().take() else {
         return;
     };

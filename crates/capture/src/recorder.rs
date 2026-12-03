@@ -9,7 +9,11 @@ use parking_lot::{Condvar, Mutex};
 use rewind_trace::{Traced, trace};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED};
+use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_MODE_CHANGE_IN_PROGRESS, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
@@ -55,6 +59,91 @@ const MEMORY_SHARE: u64 = 4;
 const STARTUP_GRACE: Duration = Duration::from_secs(4);
 const STALL_AFTER: Duration = Duration::from_secs(5);
 const AREA: &str = "recorder";
+const LOSS_DELAY_MAX: Duration = Duration::from_millis(500);
+const LOSS_FORGOTTEN: Duration = Duration::from_secs(2);
+const LOSS_PATIENCE: Duration = Duration::from_secs(10);
+const MODE_SETTLE: Duration = Duration::from_secs(4);
+const RENEW_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loss {
+    Away,
+    Brief,
+    Real,
+}
+
+fn device_gone(error: &CaptureError) -> bool {
+    matches!(error, CaptureError::Windows(inner) if inner.code() == DXGI_ERROR_DEVICE_REMOVED)
+}
+
+fn renewable(error: &CaptureError) -> bool {
+    loss(error) != Loss::Real && !device_gone(error)
+}
+
+fn renew(
+    shared: &Shared,
+    gpu: &Gpu,
+    size: (u32, u32),
+    lost: u32,
+) -> Result<Option<Duplicator>> {
+    let since = Instant::now();
+    let mut delay = (RENEW_DELAY * lost).min(LOSS_DELAY_MAX);
+    loop {
+        if shared.stop.load(Ordering::Relaxed) || !wanted(shared) {
+            return Ok(None);
+        }
+        *shared.pulse.lock() = Some((Instant::now(), false));
+        thread::sleep(delay);
+        delay = RENEW_DELAY;
+        match Duplicator::new(&gpu.device, &gpu.output) {
+            Ok(duplicator) if (duplicator.width, duplicator.height) == size => {
+                return Ok(Some(duplicator));
+            }
+            Ok(duplicator) => {
+                if since.elapsed() >= MODE_SETTLE {
+                    trace!(
+                        AREA,
+                        "the screen stays at {}x{} instead of {size:?}, taking the new size",
+                        duplicator.width,
+                        duplicator.height
+                    );
+                    return Ok(None);
+                }
+            }
+            Err(error) => {
+                let waited = match loss(&error) {
+                    Loss::Away => !device_gone(&error),
+                    Loss::Brief => since.elapsed() < LOSS_PATIENCE,
+                    Loss::Real => false,
+                };
+                if !waited {
+                    return Err(error).traced(AREA, "renew desktop duplication");
+                }
+            }
+        }
+    }
+}
+
+fn loss(error: &CaptureError) -> Loss {
+    let CaptureError::Windows(inner) = error else {
+        return Loss::Real;
+    };
+    let code = inner.code();
+    if code == DXGI_ERROR_ACCESS_LOST
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == E_ACCESSDENIED
+        || code == DXGI_ERROR_SESSION_DISCONNECTED
+    {
+        Loss::Away
+    } else if code == DXGI_ERROR_INVALID_CALL
+        || code == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+        || code == DXGI_ERROR_UNSUPPORTED
+    {
+        Loss::Brief
+    } else {
+        Loss::Real
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioLayout {
@@ -855,26 +944,47 @@ fn audio_loop(shared: &Shared) {
 
 fn video_loop(shared: &Shared) {
     let _boost = Boost::enter();
+    let mut losses = 0u32;
+    let mut outage: Option<Instant> = None;
+    let mut last_loss: Option<Instant> = None;
     while !shared.stop.load(Ordering::Relaxed) {
         let seen = shared.wake.seen();
         if !wanted(shared) {
             shared.wake.wait(seen, IDLE_WAIT);
             continue;
         }
-        if let Err(error) = video_session(shared) {
-            let lost = matches!(
-                &error,
-                CaptureError::Windows(inner)
-                    if inner.code() == DXGI_ERROR_ACCESS_LOST || inner.code() == DXGI_ERROR_DEVICE_REMOVED
-            );
+        let began = Instant::now();
+        let settling = last_loss.is_some_and(|at| at.elapsed() < MODE_SETTLE);
+        let outcome = video_session(shared, settling);
+        if began.elapsed() > LOSS_FORGOTTEN {
+            losses = 0;
+            outage = None;
+        }
+        if let Err(error) = outcome {
+            let kind = loss(&error);
+            let since = *outage.get_or_insert_with(Instant::now);
+            let lost = match kind {
+                Loss::Away => true,
+                Loss::Brief => since.elapsed() < LOSS_PATIENCE,
+                Loss::Real => false,
+            };
             trace!(
                 AREA,
-                "FAILED video session, desktop access lost {lost}, restarting: {error:?}"
+                "FAILED video session, {kind:?}, desktop access lost {lost}, outage lasts {:?}, restarting: {error:?}",
+                since.elapsed()
             );
-            if !lost {
+            if lost {
+                last_loss = Some(Instant::now());
+                *shared.pulse.lock() = Some((Instant::now(), false));
+            } else {
                 shared.fail(&error);
             }
-            thread::sleep(if lost { IDLE_DELAY } else { RESTART_DELAY });
+            losses = if lost { losses + 1 } else { 0 };
+            thread::sleep(if lost {
+                (IDLE_DELAY * losses).min(LOSS_DELAY_MAX)
+            } else {
+                RESTART_DELAY
+            });
         }
     }
 }
@@ -1104,7 +1214,7 @@ impl Source {
     }
 }
 
-fn video_session(shared: &Shared) -> Result<()> {
+fn video_session(shared: &Shared, settling: bool) -> Result<()> {
     trace!(AREA, "video session starting");
     let _runtime = Runtime::enter().traced(AREA, "enter the COM runtime for video")?;
     let config = &shared.config;
@@ -1113,6 +1223,16 @@ fn video_session(shared: &Shared) -> Result<()> {
     let source = capture.size();
     let target = fit(source, config.height);
     trace!(AREA, "capture size {source:?}, encoded size {target:?}");
+    let known = shared.video_format.lock().clone();
+    if settling && known.is_some_and(|format| (format.width, format.height) != target) {
+        trace!(
+            AREA,
+            "the screen mode is still changing, size {target:?} is not kept, waiting for it to settle"
+        );
+        *shared.pulse.lock() = Some((Instant::now(), false));
+        thread::sleep(IDLE_DELAY);
+        return Ok(());
+    }
     let mut converter = Converter::new(&gpu.device, &gpu.context, source, target, config.fps)
         .traced(AREA, "create the colour converter")?;
     let mut encoder = Encoder::new(
@@ -1142,6 +1262,7 @@ fn video_session(shared: &Shared) -> Result<()> {
     let mut last_encoded = Instant::now() - IDLE_FRAME;
     let mut last_key = Instant::now() - KEY_INTERVAL;
     let mut retry = false;
+    let mut lost = 0u32;
 
     let frame_interval = Duration::from_secs(1) / config.fps.max(1);
 
@@ -1184,7 +1305,29 @@ fn video_session(shared: &Shared) -> Result<()> {
             } else {
                 IDLE_DELAY
             };
-        let Some(acquired) = capture.acquire(wait).traced(AREA, "acquire a frame")? else {
+        let acquired = match capture.acquire(wait) {
+            Err(error) if !capture.is_window() && renewable(&error) => {
+                lost += 1;
+                trace!(
+                    AREA,
+                    "desktop duplication lost, loss {lost} in a row, renewing it and keeping the encoder: {error:?}"
+                );
+                capture.release();
+                drop(capture);
+                let Some(renewed) = renew(shared, &gpu, source, lost)? else {
+                    trace!(
+                        AREA,
+                        "desktop duplication was not renewed at the same size, reopening the video session"
+                    );
+                    return Ok(());
+                };
+                trace!(AREA, "desktop duplication renewed");
+                capture = Source::Desktop(renewed);
+                continue;
+            }
+            other => other.traced(AREA, "acquire a frame")?,
+        };
+        let Some(acquired) = acquired else {
             trace!(
                 AREA,
                 "the captured window closed, reopening the video session"
@@ -1197,6 +1340,7 @@ fn video_session(shared: &Shared) -> Result<()> {
         match acquired {
             Acquired::Frame { texture, presents } => {
                 fresh = Instant::now();
+                lost = 0;
                 counters.presents += presents;
                 snapshot_requests(shared, &gpu, &texture)
                     .traced(AREA, "take a screenshot or thumbnail of the frame")?;
@@ -1367,6 +1511,19 @@ mod tests {
         let mut starved = Ring::new(replay, spool_cap(needed, disk_free) as usize, 1, None);
         fill(&mut starved);
         assert!(starved.buffered() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_desktop_taken_away_is_waited_out_quietly() {
+        let windows = |code: windows::core::HRESULT| CaptureError::Windows(code.into());
+        assert_eq!(loss(&windows(E_ACCESSDENIED)), Loss::Away);
+        assert_eq!(loss(&windows(DXGI_ERROR_ACCESS_LOST)), Loss::Away);
+        assert_eq!(loss(&windows(DXGI_ERROR_SESSION_DISCONNECTED)), Loss::Away);
+        assert_eq!(loss(&windows(DXGI_ERROR_INVALID_CALL)), Loss::Brief);
+        assert_eq!(
+            loss(&windows(windows::Win32::Foundation::E_OUTOFMEMORY)),
+            Loss::Real
+        );
     }
 
     fn pulse(age: u64, active: bool, encoded_fps: u32) -> Option<Pulse> {

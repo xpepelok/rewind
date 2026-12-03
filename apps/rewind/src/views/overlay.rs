@@ -320,7 +320,13 @@ impl Overlay {
                 window,
                 |overlay, _, event, window, cx| match event {
                     UiEvent::ToggleOverlay => {
-                        if overlay.open {
+                        let in_front = platform::window::in_front();
+                        rewind_trace::trace!(
+                            "overlay",
+                            "toggle requested, open {}, in front {in_front}",
+                            overlay.open
+                        );
+                        if overlay.open && in_front {
                             overlay.close(window, cx);
                         } else {
                             overlay.show(window, cx);
@@ -501,6 +507,7 @@ impl Overlay {
             }
         });
         motion::restart(PANEL, PANEL_IN, window, cx);
+        platform::window::return_to_game();
         cx.notify();
     }
 

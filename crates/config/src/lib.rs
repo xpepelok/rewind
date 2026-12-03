@@ -17,7 +17,7 @@ pub use settings::{
     GalleryKind, GallerySort, GameProfile, Interface, MARK_SPAN_MAX_SECONDS, MARK_SPAN_MIN_SECONDS,
     MicMode, Notifications, OverlayPart, Profiles, Quality, QuickShare, REPLAY_MAX_SECONDS,
     REPLAY_MIN_SECONDS, REPLAY_STEPS, ReplaySaving, Resolution, Screenshots, Settings, ShareHost,
-    Sharing, Specs, StatsLayout, Theme, Tracks, UploadMode, UploadPrivacy, VOLUME_MAX, Video,
+    Sharing, Specs, StatsItem, StatsItems, StatsLayout, Theme, Tracks, UploadMode, UploadPrivacy, VOLUME_MAX, Video,
     YouTube, replay_step,
 };
 pub use store::Store;

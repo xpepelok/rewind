@@ -327,9 +327,121 @@ pub enum FontColor {
 
 cycle!(FontColor { White => "Белый", Green => "Зелёный", Yellow => "Жёлтый" });
 
+macro_rules! stats_items {
+    ($($variant:ident => $title:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum StatsItem {
+            $($variant),+
+        }
+
+        impl StatsItem {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn title(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $title),+
+                }
+            }
+        }
+    };
+}
+
+stats_items! {
+    Fps => "Частота кадров на экране",
+    Recording => "Частота кадров записи",
+    FrameTime => "Время кадра игры",
+    Low1 => "1% low",
+    Low01 => "0.1% low",
+    FrameGraph => "График времени кадра",
+    GpuLoad => "Загрузка видеокарты",
+    GpuTemperature => "Температура видеокарты",
+    GpuMemory => "Видеопамять",
+    GpuClock => "Частота видеокарты",
+    GpuMemoryClock => "Частота видеопамяти",
+    GpuEncoder => "Загрузка кодировщика видеокарты",
+    GpuLimit => "Ограничение видеокарты (перегрев или мощность)",
+    GpuFan => "Вентилятор видеокарты",
+    GpuPower => "Потребление видеокарты",
+    CpuLoad => "Загрузка процессора",
+    CpuBusiestCore => "Самое нагруженное ядро",
+    CpuClock => "Частота процессора",
+    Memory => "Оперативная память",
+    Network => "Скорость сети",
+    Buffer => "Буфер мгновенного повтора",
+    Dropped => "Пропущенные кадры записи",
+    Disk => "Свободное место для записей",
+    Battery => "Заряд батареи",
+    Clock => "Часы",
+    Session => "Время работы Rewind",
+}
+
+impl StatsItem {
+    pub const fn needs_frames(self) -> bool {
+        matches!(
+            self,
+            Self::FrameTime | Self::Low1 | Self::Low01 | Self::FrameGraph
+        )
+    }
+
+    pub const fn needs_sensors(self) -> bool {
+        !matches!(
+            self,
+            Self::Fps
+                | Self::Recording
+                | Self::Buffer
+                | Self::Dropped
+                | Self::Clock
+                | Self::Session
+        ) && !self.needs_frames()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatsItems {
+    pub shown: Vec<StatsItem>,
+}
+
+impl Default for StatsItems {
+    fn default() -> Self {
+        Self {
+            shown: vec![
+                StatsItem::Fps,
+                StatsItem::Recording,
+                StatsItem::GpuLoad,
+                StatsItem::GpuTemperature,
+                StatsItem::CpuLoad,
+            ],
+        }
+    }
+}
+
+impl StatsItems {
+    pub fn shows(&self, item: StatsItem) -> bool {
+        self.shown.contains(&item)
+    }
+
+    pub fn toggle(&mut self, item: StatsItem) {
+        if self.shows(item) {
+            self.shown.retain(|shown| *shown != item);
+        } else {
+            self.shown.push(item);
+        }
+    }
+
+    pub fn needs_sensors(&self) -> bool {
+        self.shown.iter().any(|item| item.needs_sensors())
+    }
+
+    pub fn needs_frames(&self) -> bool {
+        self.shown.iter().any(|item| item.needs_frames())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Interface {
+    pub stats_items: StatsItems,
     pub stats_corner: Corner,
     pub stats_x: u8,
     pub stats_y: u8,
@@ -346,6 +458,7 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            stats_items: StatsItems::default(),
             stats_corner: Corner::TopRight,
             stats_x: 100,
             stats_y: 0,

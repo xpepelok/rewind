@@ -42,8 +42,16 @@ impl WindowCapture {
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsBorderRequired(false);
+        let borderless = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);
+        rewind_trace::trace!(
+            "window-capture",
+            "capturing window {:?} alone, {}x{}, capture border switched off {borderless:?}, border still required {:?}",
+            window.0,
+            size.Width,
+            size.Height,
+            session.IsBorderRequired()
+        );
         session.StartCapture()?;
         Ok(Self {
             window,

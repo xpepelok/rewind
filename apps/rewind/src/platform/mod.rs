@@ -1,8 +1,10 @@
 pub mod clipboard;
+pub mod frames;
 pub mod http;
 pub mod instance;
 pub mod nvidia;
 pub mod screen;
+pub mod sensors;
 pub mod shell;
 pub mod specs;
 pub mod system;
