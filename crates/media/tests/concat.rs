@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rewind_media::{MediaError, Runtime, Span, audio_tracks, concat, frames_at, probe, trim};
+use rewind_media::{
+    MediaError, Runtime, Span, audio_tracks, concat, frame_at, frames_at, probe, trim,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSinkWriter, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
@@ -242,4 +244,33 @@ fn trimming_and_joining_keep_the_audio_tracks_in_their_order() {
     let joined = temp.path().join("joined.mp4");
     concat(&[source, trimmed], &joined, &|_| {}).unwrap();
     assert_eq!(audio_rates(&joined), rates);
+}
+
+#[test]
+#[ignore = "needs media foundation encoder"]
+fn the_frame_under_the_playhead_is_the_one_read() {
+    const FRAMES: u32 = 60;
+    let _runtime = Runtime::enter().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("clip.mp4");
+    make_clip(&clip, 640, 360, FRAMES, &[24_000]);
+    let frame_hns = HNS / i64::from(FPS);
+    for index in [0u32, 1, 7, 29, 30, 31, 44, 59] {
+        let middle = i64::from(index) * frame_hns + frame_hns / 2;
+        let at = Duration::from_nanos(middle as u64 * 100);
+        let frame = frame_at(&clip, at).unwrap();
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert_eq!(frame.pixels.len(), 640 * 360 * 4);
+        let shade = f64::from(frame.pixels[(180 * 640 + 320) * 4]);
+        let read = (shade * f64::from(FRAMES) / 255.0).round() as u32;
+        let near = read.abs_diff(index) <= 1;
+        assert!(
+            near,
+            "asked for frame {index}, shade {shade} is frame {read}"
+        );
+    }
+    let past = frame_at(&clip, Duration::from_secs(30)).unwrap();
+    assert_eq!(past.pixels.len(), 640 * 360 * 4);
+    let last = f64::from(past.pixels[(180 * 640 + 320) * 4]) * 60.0 / 255.0;
+    assert!(last.round() >= 58.0, "the last frame is {last}");
 }

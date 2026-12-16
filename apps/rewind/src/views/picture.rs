@@ -4,24 +4,25 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render,
-    RenderImage, ScrollEvent, Subscription, Window, anchored, deferred, div, img, prelude::*, px,
+    RenderImage, ScrollEvent, Subscription, Window, div, img, prelude::*, px,
 };
 use image::{ImageFormat, RgbaImage};
 
 use rewind_media::{Area, Mark};
 
 use crate::assets::{Icon, icon};
+use crate::motion::Key;
 use crate::platform;
 use crate::state::Rewind;
 use crate::theme::{
     CONTROL_TEXT, FONT_FAMILY, GUTTER, HEADER_HEIGHT, ICON, PAGE_TITLE_TEXT, Palette, SMALL_TEXT,
     ThemeExt,
 };
+use crate::ui::menu::{self, entry};
 use crate::ui::{ButtonKind, button, strong};
 use crate::views::annotate::{self, Annotate, Board, Tool, compose, render_image, separator};
 
-const MENU_WIDTH: f32 = 220.0;
-const MENU_ITEM: f32 = 36.0;
+const MENU_KEY: Key = Key::of("picture.menu");
 const BAR_HEIGHT: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +326,7 @@ impl Picture {
             self.board.palette = Some(event.position);
         } else {
             self.menu = Some(event.position);
+            menu::open(MENU_KEY, window, cx);
         }
         cx.stop_propagation();
         cx.notify();
@@ -614,59 +616,34 @@ impl Picture {
             .into_any_element()
     }
 
-    fn menu_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = cx.palette();
-        let position = self.menu?;
-        let mut actions = vec![(MenuAction::Copy, Icon::Copy, "Копировать")];
+    fn menu_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at = self.menu?;
+        let mut entries = vec![entry(MenuAction::Copy, Icon::Copy, "Копировать")];
         if !self.editing {
-            actions.push((MenuAction::Edit, Icon::Edit, "Редактировать"));
+            entries.push(entry(MenuAction::Edit, Icon::Edit, "Редактировать"));
         }
-        actions.push((MenuAction::Publish, Icon::Upload, "Опубликовать"));
-        let items = actions.into_iter().map(|(action, glyph, label)| {
-            div()
-                .id(("picture-menu", action as usize))
-                .h(px(MENU_ITEM))
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(14.0))
-                .cursor_pointer()
-                .hover(|style| style.bg(p.hover))
-                .child(icon(glyph, 18.0, p.icon))
-                .child(
-                    div()
-                        .text_size(px(CONTROL_TEXT))
-                        .text_color(p.text)
-                        .child(label),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |picture, _, window, cx| {
-                        cx.stop_propagation();
-                        picture.run_menu(action, window, cx);
-                    }),
-                )
-        });
-        Some(
-            deferred(
-                anchored().position(position).snap_to_window().child(
-                    div()
-                        .id("picture-menu")
-                        .w(px(MENU_WIDTH))
-                        .py(px(4.0))
-                        .bg(p.header)
-                        .shadow(p.toast_shadow())
-                        .occlude()
-                        .children(items)
-                        .on_mouse_down_out(cx.listener(|picture, _, _, cx| {
-                            picture.menu = None;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+        entries.push(entry(MenuAction::Publish, Icon::Upload, "Опубликовать"));
+        Some(menu::context_menu(
+            "picture-menu",
+            MENU_KEY,
+            at,
+            entries,
+            |picture: &mut Self, action, window, cx| picture.run_menu(action, window, cx),
+            |picture: &mut Self, event: &MouseDownEvent, window, cx| {
+                if event.button != MouseButton::Right || picture.editing {
+                    picture.close_menu(window, cx);
+                }
+            },
+            window,
+            cx,
+        ))
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            menu::close(MENU_KEY, window, cx);
+            cx.notify();
+        }
     }
 }
 
@@ -684,7 +661,7 @@ impl Render for Picture {
             .editing
             .then(|| annotate::crop_handles(&self.board, &p));
         let typing = annotate::typing_field(&self.board, &p);
-        let menu = self.menu_layer(cx);
+        let menu = self.menu_layer(window, cx);
         let palette = annotate::palette_popover(&self.board, "picture-palette", Vec::new(), cx);
         let backdrop = self.board.backdrop().or_else(|| self.shown.clone());
         let cursor = if self.editing {

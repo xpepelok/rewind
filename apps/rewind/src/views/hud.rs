@@ -5,10 +5,10 @@ use gpui::{
     prelude::*, px, relative,
 };
 
+use rewind_capture::Stats;
 use rewind_config::{
     Corner, FontColor, Interface, MicMode, OverlayPart, StatsItem, StatsItems, StatsLayout,
 };
-use rewind_capture::Stats;
 
 use crate::platform::frames::Frames;
 use crate::platform::sensors::{Limit, Reading};
@@ -21,6 +21,7 @@ use crate::state::{Rewind, TOAST_EXIT, Toast};
 use crate::theme::{CONTROL_TEXT, FONT_FAMILY, Palette, SMALL_TEXT, ThemeExt, alpha};
 
 const MARGIN: f32 = 24.0;
+const STATS_EDGE: f32 = 0.0;
 const TOAST_WIDTH: f32 = 380.0;
 const TOAST_BADGE: f32 = 60.0;
 const TOAST_TITLE: f32 = 15.0;
@@ -113,7 +114,10 @@ pub fn stat_entries(items: &StatsItems, readout: &Readout) -> Vec<(&'static str,
                 ),
                 StatsItem::FrameTime => {
                     let frames = frames.as_ref()?;
-                    ("GAME", format!("{} к/с · {:.1} мс", frames.fps, frames.frame_ms))
+                    (
+                        "GAME",
+                        format!("{} к/с · {:.1} мс", frames.fps, frames.frame_ms),
+                    )
                 }
                 StatsItem::Low1 => ("1%", frames.as_ref()?.low_1?.to_string()),
                 StatsItem::Low01 => ("0.1%", frames.as_ref()?.low_01?.to_string()),
@@ -151,7 +155,10 @@ pub fn stat_entries(items: &StatsItems, readout: &Readout) -> Vec<(&'static str,
                 ),
                 StatsItem::Memory => {
                     let (used, total) = sensors.memory_mb?;
-                    ("RAM", format!("{}/{} ГБ", gigabytes(used), gigabytes(total)))
+                    (
+                        "RAM",
+                        format!("{}/{} ГБ", gigabytes(used), gigabytes(total)),
+                    )
                 }
                 StatsItem::Network => {
                     let (down, up) = sensors.network_bytes?;
@@ -166,10 +173,9 @@ pub fn stat_entries(items: &StatsItems, readout: &Readout) -> Vec<(&'static str,
                         .encoding
                         .then(|| format!("{} с", stats.buffered.as_secs()))?,
                 ),
-                StatsItem::Dropped => (
-                    "DROP",
-                    readout.encoding.then(|| stats.dropped.to_string())?,
-                ),
+                StatsItem::Dropped => {
+                    ("DROP", readout.encoding.then(|| stats.dropped.to_string())?)
+                }
                 StatsItem::Disk => ("DISK", format!("{} ГБ", sensors.disk_free_gb?)),
                 StatsItem::Battery => ("BAT", format!("{}%", sensors.battery?)),
                 StatsItem::Clock => (
@@ -377,7 +383,7 @@ impl Hud {
                 let cover = TOAST_BADGE + (TOAST_WIDTH - TOAST_BADGE) * (1.0 - wipe);
                 div()
                     .relative()
-                    .left(px((1.0 - slide) * (TOAST_WIDTH + MARGIN)))
+                    .left(px((1.0 - slide) * TOAST_WIDTH))
                     .flex()
                     .min_h(px(TOAST_BADGE))
                     .bg(p.toast)
@@ -435,7 +441,7 @@ impl Hud {
         div()
             .absolute()
             .top(px(MARGIN))
-            .right(px(MARGIN))
+            .right(px(0.0))
             .w(px(TOAST_WIDTH))
             .flex()
             .flex_col()
@@ -553,7 +559,7 @@ impl Hud {
             div()
                 .absolute()
                 .inset_0()
-                .p(px(MARGIN))
+                .p(px(STATS_EDGE))
                 .child(spaced(
                     f32::from(interface.stats_y) / 100.0,
                     horizontal.h_auto(),

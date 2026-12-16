@@ -1,5 +1,6 @@
 pub mod images;
 pub mod input;
+pub mod menu;
 pub mod scrollbar;
 
 use std::path::PathBuf;

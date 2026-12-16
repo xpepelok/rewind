@@ -9,17 +9,17 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, HMODULE};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
     PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::{HSTRING, PCSTR, PCWSTR, s, w};
 
 use crate::platform::frames;
@@ -237,8 +237,7 @@ struct CoreTimes {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtQuerySystemInformation(class: u32, buffer: *mut c_void, size: u32, used: *mut u32)
-    -> i32;
+    fn NtQuerySystemInformation(class: u32, buffer: *mut c_void, size: u32, used: *mut u32) -> i32;
 }
 
 fn core_times() -> Vec<(u64, u64)> {
@@ -260,7 +259,10 @@ fn core_times() -> Vec<(u64, u64)> {
         .into_iter()
         .map(|core| {
             let positive = |ticks: i64| u64::try_from(ticks).unwrap_or(0);
-            (positive(core.idle), positive(core.kernel) + positive(core.user))
+            (
+                positive(core.idle),
+                positive(core.kernel) + positive(core.user),
+            )
         })
         .collect()
 }
@@ -291,8 +293,9 @@ impl Clock {
                 .then_some(counter)
         };
         let nominal = counter(w!("\\Processor Information(_Total)\\Processor Frequency"))?;
-        let performance =
-            counter(w!("\\Processor Information(_Total)\\% Processor Performance"))?;
+        let performance = counter(w!(
+            "\\Processor Information(_Total)\\% Processor Performance"
+        ))?;
         let _ = unsafe { PdhCollectQueryData(query) };
         Some(Self {
             query,
@@ -303,7 +306,8 @@ impl Clock {
 
     fn value(counter: PDH_HCOUNTER) -> Option<f64> {
         let mut value = PDH_FMT_COUNTERVALUE::default();
-        let read = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
+        let read =
+            unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
         (read == ERROR_SUCCESS.0).then(|| unsafe { value.Anonymous.doubleValue })
     }
 

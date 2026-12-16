@@ -170,8 +170,7 @@ fn start_session() -> Result<CONTROLTRACE_HANDLE, WIN32_ERROR> {
     let name = wide(SESSION);
     let mut properties = properties();
     let mut session = CONTROLTRACE_HANDLE::default();
-    let started =
-        unsafe { StartTraceW(&mut session, PCWSTR(name.as_ptr()), &mut properties.base) };
+    let started = unsafe { StartTraceW(&mut session, PCWSTR(name.as_ptr()), &mut properties.base) };
     if started != ERROR_SUCCESS {
         return Err(started);
     }
@@ -371,13 +370,14 @@ mod tests {
         let seen = SEEN.lock().take().unwrap_or_default();
         let mut rows: Vec<_> = seen.into_iter().collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1));
-        for ((process, provider, id), count) in rows
-            .iter()
-            .filter(|row| row.0.2 == KERNEL_PRESENT)
-            .take(20)
+        for ((process, provider, id), count) in
+            rows.iter().filter(|row| row.0.2 == KERNEL_PRESENT).take(20)
         {
             println!("pid {process} provider {provider:08x} event {id} seen {count}");
         }
-        assert!(rows.iter().any(|row| row.0.2 == KERNEL_PRESENT && row.1 > 30));
+        assert!(
+            rows.iter()
+                .any(|row| row.0.2 == KERNEL_PRESENT && row.1 > 30)
+        );
     }
 }

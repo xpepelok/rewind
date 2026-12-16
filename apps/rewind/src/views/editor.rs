@@ -21,8 +21,10 @@ use rewind_media::{
 };
 use rewind_trace::{Traced, trace};
 
+mod frame;
 mod tools;
 
+use frame::FrameMenu;
 use tools::{Item, LaneDrag, StageDrag, Tool};
 
 use crate::assets::{Icon, icon};
@@ -122,6 +124,7 @@ pub struct Editor {
     busy: bool,
     confirm: Option<Confirm>,
     picker: Option<Picker>,
+    frame_menu: Option<FrameMenu>,
     error: Option<&'static str>,
     focus: FocusHandle,
     _subscription: Subscription,
@@ -289,6 +292,7 @@ impl Editor {
             busy: false,
             confirm: None,
             picker: None,
+            frame_menu: None,
             error: None,
             focus: cx.focus_handle(),
             _subscription: subscription,
@@ -567,7 +571,8 @@ impl Editor {
                 }
             }
             "escape" => {
-                if self.confirm.is_some() || self.picker.is_some() {
+                if self.close_frame_menu(window, cx) {
+                } else if self.confirm.is_some() || self.picker.is_some() {
                     self.confirm = None;
                     self.picker = None;
                 } else if self.tool != Tool::Pointer {
@@ -921,6 +926,7 @@ impl Editor {
                 Tool::Crop | Tool::Draw => gpui::CursorStyle::Crosshair,
             })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_stage_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_stage_right))
             .into_any_element()
     }
 
@@ -1651,6 +1657,7 @@ impl Render for Editor {
         let lane = self.lane(cx);
         let sidebar = self.sidebar(cx);
         let dialog = self.confirm.map(|confirm| self.dialog(confirm, cx));
+        let frame_menu = self.frame_menu_layer(window, cx);
         let backdrop = self.picker.map(|_| {
             div()
                 .id("picker-backdrop")
@@ -1706,6 +1713,7 @@ impl Render for Editor {
             )
             .children(backdrop)
             .children(dialog)
+            .children(frame_menu)
     }
 }
 

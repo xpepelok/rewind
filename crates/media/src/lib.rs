@@ -50,6 +50,6 @@ pub use runtime::Runtime;
 #[cfg(windows)]
 pub use text::draw_text;
 #[cfg(windows)]
-pub use thumbnail::{frames_at, thumbnail};
+pub use thumbnail::{frame_at, frames_at, thumbnail};
 #[cfg(windows)]
 pub use trim::{trim, trim_in_place};

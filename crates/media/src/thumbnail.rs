@@ -2,11 +2,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFSourceReader, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READERF_ENDOFSTREAM,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
-    MFVideoFormat_RGB32,
+    IMFAttributes, IMFSample, IMFSourceReader, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes,
+    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING};
@@ -20,6 +20,8 @@ use crate::probe::video_stream;
 use crate::span::Span;
 
 const MAX_ATTEMPTS: u32 = 120;
+const MAX_SKIPPED: u32 = 6000;
+const LAST_FRAMES: Duration = Duration::from_secs(1);
 
 fn pack(width: u32, height: u32) -> u64 {
     (u64::from(width) << 32) | u64::from(height)
@@ -76,6 +78,49 @@ fn seek(reader: &IMFSourceReader, at: Duration) -> Result<()> {
     Ok(())
 }
 
+pub fn shown_at(start: i64, length: i64, target: i64) -> bool {
+    start + length.max(1) > target
+}
+
+fn read_frame_at(
+    reader: &IMFSourceReader,
+    stream: u32,
+    width: u32,
+    height: u32,
+    stride: i32,
+    target: i64,
+) -> Result<Frame> {
+    let mut last = None;
+    for _ in 0..MAX_SKIPPED {
+        let mut flags = 0u32;
+        let mut start = 0i64;
+        let mut sample = None;
+        unsafe {
+            reader.ReadSample(
+                stream,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut start),
+                Some(&mut sample),
+            )
+        }?;
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            break;
+        }
+        let Some(sample) = sample else {
+            continue;
+        };
+        let length = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+        let reached = shown_at(start, length, target);
+        last = Some(sample);
+        if reached {
+            break;
+        }
+    }
+    pixels_of(&last.ok_or(MediaError::NoFrame)?, width, height, stride)
+}
+
 fn read_frame(
     reader: &IMFSourceReader,
     stream: u32,
@@ -93,33 +138,57 @@ fn read_frame(
         let Some(sample) = sample else {
             continue;
         };
-        let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
-        let mut data = std::ptr::null_mut();
-        let mut length = 0u32;
-        unsafe { buffer.Lock(&mut data, None, Some(&mut length)) }?;
-        let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
-        let row = (width * 4) as usize;
-        let pitch = stride.unsigned_abs() as usize;
-        let mut pixels = Vec::with_capacity(row * height as usize);
-        for line in 0..height as usize {
-            let source = if stride < 0 {
-                height as usize - 1 - line
-            } else {
-                line
-            };
-            let start = source * pitch;
-            if let Some(chunk) = bytes.get(start..start + row) {
-                pixels.extend_from_slice(chunk);
-            }
-        }
-        unsafe { buffer.Unlock() }?;
-        return Ok(Frame {
-            width,
-            height,
-            pixels,
-        });
+        return pixels_of(&sample, width, height, stride);
     }
     Err(MediaError::NoFrame)
+}
+
+fn pixels_of(sample: &IMFSample, width: u32, height: u32, stride: i32) -> Result<Frame> {
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
+    let mut data = std::ptr::null_mut();
+    let mut length = 0u32;
+    unsafe { buffer.Lock(&mut data, None, Some(&mut length)) }?;
+    let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
+    let row = (width * 4) as usize;
+    let pitch = stride.unsigned_abs() as usize;
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    for line in 0..height as usize {
+        let source = if stride < 0 {
+            height as usize - 1 - line
+        } else {
+            line
+        };
+        let start = source * pitch;
+        if let Some(chunk) = bytes.get(start..start + row) {
+            pixels.extend_from_slice(chunk);
+        }
+    }
+    unsafe { buffer.Unlock() }?;
+    Ok(Frame {
+        width,
+        height,
+        pixels,
+    })
+}
+
+pub fn frame_at(source: &Path, at: Duration) -> Result<Frame> {
+    let (reader, stream, width, height, stride) = open(source, None)?;
+    let target = Span::hns(at);
+    let exact = seek(&reader, at)
+        .and_then(|()| read_frame_at(&reader, stream, width, height, stride, target));
+    if exact.is_ok() {
+        return exact;
+    }
+    let length = unsafe {
+        reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+    }?;
+    let length = u64::try_from(&length).unwrap_or(0);
+    let end = Duration::from_nanos(length.saturating_mul(100));
+    if end >= at {
+        return exact;
+    }
+    seek(&reader, end.saturating_sub(LAST_FRAMES))?;
+    read_frame_at(&reader, stream, width, height, stride, target)
 }
 
 pub fn frames_at(
@@ -179,4 +248,18 @@ pub fn thumbnail(source: &Path, at: Duration, max_width: u32, destination: &Path
         },
         Some(max_width),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_at;
+
+    #[test]
+    fn the_frame_on_screen_is_the_one_covering_the_moment() {
+        assert!(!shown_at(0, 100, 100));
+        assert!(shown_at(100, 100, 100));
+        assert!(shown_at(100, 100, 199));
+        assert!(!shown_at(100, 100, 200));
+        assert!(shown_at(100, 0, 100));
+    }
 }
