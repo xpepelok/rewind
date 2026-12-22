@@ -79,8 +79,21 @@ fn parse(xml: &str) -> Vec<Game> {
     games
 }
 
+static GAMES: OnceLock<Vec<Game>> = OnceLock::new();
+
+pub fn warm_up() {
+    if GAMES.get().is_some() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("rewind-catalog".to_owned())
+        .spawn(|| {
+            games();
+        })
+        .ok();
+}
+
 fn games() -> &'static [Game] {
-    static GAMES: OnceLock<Vec<Game>> = OnceLock::new();
     GAMES.get_or_init(|| {
         catalog_path()
             .and_then(|path| std::fs::read(path).ok())

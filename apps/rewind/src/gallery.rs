@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use image::ImageFormat;
+use parking_lot::Mutex;
 use rewind_config::{Gallery, GalleryKind, GallerySort};
 
 const SCAN_DEPTH: usize = 2;
@@ -115,9 +117,9 @@ impl GalleryItem {
 }
 
 pub fn games(items: &[GalleryItem]) -> Vec<String> {
-    let mut games: Vec<String> = items.iter().map(|item| item.game.clone()).collect();
+    let unique: HashSet<&str> = items.iter().map(|item| item.game.as_str()).collect();
+    let mut games: Vec<String> = unique.into_iter().map(str::to_owned).collect();
     games.sort_by_cached_key(|game| (game.to_lowercase(), game.clone()));
-    games.dedup();
     games
 }
 
@@ -135,7 +137,7 @@ pub fn arrange(items: &[GalleryItem], view: &Gallery) -> Vec<GalleryItem> {
         GallerySort::Smallest => shown.sort_by_key(|item| item.size),
         GallerySort::Longest => shown.sort_by_key(|item| std::cmp::Reverse(length(item))),
         GallerySort::Shortest => shown.sort_by_key(length),
-        GallerySort::Name => shown.sort_by_key(|item| file_name(&item.path)),
+        GallerySort::Name => shown.sort_by_cached_key(|item| file_name(&item.path)),
     }
     shown
 }
@@ -210,6 +212,12 @@ impl Scanner {
 pub fn thumbnail_path(thumbnails: &Path, path: &Path) -> Option<PathBuf> {
     path.file_name()
         .map(|name| thumbnails.join(format!("{}.png", name.to_string_lossy())))
+}
+
+pub fn remove_thumbnail(thumbnails: &Path, path: &Path) {
+    if let Some(thumbnail) = thumbnail_path(thumbnails, path) {
+        fs::remove_file(thumbnail).ok();
+    }
 }
 
 #[derive(Default)]
@@ -365,18 +373,34 @@ pub fn scan(gallery: &Path, thumbnails: &Path, cache: &mut Cache) -> Vec<Gallery
     entries.into_iter().map(|entry| entry.item).collect()
 }
 
-pub fn enforce_limit(gallery: &Path, thumbnails: &Path, limit_bytes: u64) {
+#[derive(Clone, Default)]
+pub struct Guarded(Arc<Mutex<HashSet<String>>>);
+
+impl Guarded {
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().replace('/', "\\").to_lowercase()
+    }
+
+    pub fn replace<'a>(&self, paths: impl Iterator<Item = &'a Path>) {
+        *self.0.lock() = paths.map(Self::key).collect();
+    }
+
+    fn remove_unless_held(&self, path: &Path) -> bool {
+        let held = self.0.lock();
+        !held.contains(&Self::key(path)) && fs::remove_file(path).is_ok()
+    }
+}
+
+pub fn enforce_limit(gallery: &Path, thumbnails: &Path, limit_bytes: u64, guarded: &Guarded) {
     let files = media_files(gallery);
     let mut total: u64 = files.iter().map(|(_, _, size)| size).sum();
     for (path, _, size) in files.iter().rev() {
         if total <= limit_bytes {
             break;
         }
-        if fs::remove_file(path).is_ok() {
+        if guarded.remove_unless_held(path) {
             total = total.saturating_sub(*size);
-            if let Some(thumbnail) = thumbnail_path(thumbnails, path) {
-                fs::remove_file(thumbnail).ok();
-            }
+            remove_thumbnail(thumbnails, path);
         }
     }
 }
@@ -426,9 +450,10 @@ fn movie_header(file: &mut File, start: u64, end: u64) -> Option<Duration> {
                 (read_u32(file)?, u64::from(read_u32(file)?))
             };
             return (timescale > 0)
-                .then(|| Duration::from_secs_f64(duration as f64 / f64::from(timescale)));
+                .then(|| Duration::try_from_secs_f64(duration as f64 / f64::from(timescale)).ok())
+                .flatten();
         }
-        offset += size;
+        offset = offset.checked_add(size)?;
     }
     None
 }
@@ -444,9 +469,9 @@ pub fn mp4_duration(path: &Path) -> Option<Duration> {
             return None;
         }
         if &kind == b"moov" {
-            return movie_header(&mut file, offset + header, offset + size);
+            return movie_header(&mut file, offset + header, offset.checked_add(size)?);
         }
-        offset += size;
+        offset = offset.checked_add(size)?;
     }
     None
 }
@@ -489,6 +514,32 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(minutes),
             size,
         }
+    }
+
+    #[test]
+    fn the_disk_limit_spares_files_in_use_but_counts_them() {
+        let folder = tempfile::tempdir().expect("folder");
+        let place = |name: &str, age: u64| {
+            let path = folder.path().join(name);
+            let file = File::create(&path).expect("file");
+            file.set_len(100).expect("size");
+            file.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .expect("time");
+            path
+        };
+        let queued = place("Queued.mp4", 400);
+        let old = place("old.mp4", 300);
+        let middle = place("middle.mp4", 200);
+        let fresh = place("fresh.mp4", 100);
+        let guarded = Guarded::default();
+        let spelled = PathBuf::from(queued.to_string_lossy().replace('\\', "/").to_uppercase());
+        guarded.replace([spelled.as_path()].into_iter());
+        enforce_limit(folder.path(), folder.path(), 200, &guarded);
+        assert!(queued.exists() && fresh.exists());
+        assert!(!old.exists() && !middle.exists());
+        guarded.replace(std::iter::empty());
+        enforce_limit(folder.path(), folder.path(), 100, &guarded);
+        assert!(!queued.exists() && fresh.exists());
     }
 
     #[test]
@@ -703,6 +754,25 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"not an mp4 file at all").unwrap();
         assert_eq!(mp4_duration(file.path()), None);
+    }
+
+    #[test]
+    fn broken_sizes_and_endless_durations_are_refused() {
+        let mut looping = atom(b"ftyp", b"isom");
+        let back = u64::MAX - looping.len() as u64 + 1;
+        looping.extend_from_slice(&1u32.to_be_bytes());
+        looping.extend_from_slice(b"free");
+        looping.extend_from_slice(&back.to_be_bytes());
+        let mut endless = vec![1u8, 0, 0, 0];
+        endless.extend_from_slice(&[0u8; 16]);
+        endless.extend_from_slice(&1u32.to_be_bytes());
+        endless.extend_from_slice(&u64::MAX.to_be_bytes());
+        let endless = atom(b"moov", &atom(b"mvhd", &endless));
+        for bytes in [looping, endless] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            assert_eq!(mp4_duration(file.path()), None);
+        }
     }
 
     #[test]

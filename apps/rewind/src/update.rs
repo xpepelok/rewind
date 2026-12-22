@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gpui::Context;
 
+use crate::assets::Icon;
 use crate::platform::http::Session;
 use crate::platform::{shell, system};
 use crate::state::Rewind;
@@ -19,6 +20,12 @@ const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 const MIN_SIZE: usize = 1 << 20;
 const FOLDER: &str = "Rewind-update";
 const FILE: &str = "Rewind.exe";
+
+mod text {
+    pub const WAITS: &str = "Обновление отложено";
+    pub const WAITS_DETAIL: &str =
+        "Идут загрузки на YouTube. Когда они закончатся, запустите обновление ещё раз";
+}
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -87,7 +94,7 @@ fn check() -> Option<Release> {
     if response.status != 200 {
         return None;
     }
-    parse(&response.body).filter(|release| newer(CURRENT, &release.version))
+    parse(&response.text()).filter(|release| newer(CURRENT, &release.version))
 }
 
 fn download(release: &Release) -> Result<PathBuf, String> {
@@ -127,6 +134,21 @@ impl Rewind {
         .detach();
     }
 
+    fn update_held(&mut self, cx: &mut Context<Self>) -> bool {
+        let busy = self.youtube.queue.is_busy();
+        if busy {
+            self.update_stage = Stage::Idle;
+            self.show_toast(
+                Icon::Upload,
+                text::WAITS,
+                Some(text::WAITS_DETAIL.to_owned()),
+                false,
+                cx,
+            );
+        }
+        busy
+    }
+
     pub fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(release) = self.release.clone() else {
             return;
@@ -138,16 +160,35 @@ impl Rewind {
             shell::open_url(RELEASES_URL);
             return;
         }
+        if self.update_held(cx) {
+            return;
+        }
         self.update_stage = Stage::Downloading;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let downloaded = cx
                 .background_executor()
-                .spawn(async move {
-                    let path = download(&release)?;
-                    system::apply_update(&path).map_err(|error| error.to_string())
-                })
+                .spawn(async move { download(&release) })
                 .await;
+            let result = match downloaded {
+                Ok(path) => {
+                    if this
+                        .update(cx, |rewind, cx| {
+                            rewind.finish_saves();
+                            rewind.update_held(cx)
+                        })
+                        .unwrap_or(true)
+                    {
+                        return;
+                    }
+                    cx.background_executor()
+                        .spawn(async move {
+                            system::apply_update(&path).map_err(|error| error.to_string())
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
             if let Err(error) = result {
                 rewind_trace::trace!("update", "FAILED download or apply the update: {error:?}");
                 this.update(cx, |rewind, cx| {
@@ -173,7 +214,7 @@ mod tests {
             .get(API_HOST, LATEST_PATH)
             .expect("request");
         assert_eq!(response.status, 200);
-        let release = parse(&response.body).expect("a release with an installer");
+        let release = parse(&response.text()).expect("a release with an installer");
         assert!(newer("0.1.0", &release.version), "{}", release.version);
         let path = download(&release).expect("download");
         let size = std::fs::metadata(&path).expect("file").len();

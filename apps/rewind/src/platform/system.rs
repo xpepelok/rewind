@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS, WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
@@ -225,13 +227,21 @@ impl Drop for Service {
     }
 }
 
-fn open_service(access: u32) -> io::Result<(Service, Service)> {
+fn unless_missing<T>(opened: windows::core::Result<T>) -> io::Result<Option<T>> {
+    match opened {
+        Ok(service) => Ok(Some(service)),
+        Err(error) if error.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(None),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+fn open_service(access: u32) -> io::Result<Option<(Service, Service)>> {
     let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map_err(io::Error::other)?;
     let manager = Service(manager);
-    let service = unsafe { OpenServiceW(manager.0, &HSTRING::from(NVIDIA_SERVICE), access) }
-        .map_err(io::Error::other)?;
-    Ok((manager, Service(service)))
+    let service =
+        unless_missing(unsafe { OpenServiceW(manager.0, &HSTRING::from(NVIDIA_SERVICE), access) })?;
+    Ok(service.map(|service| (manager, Service(service))))
 }
 
 fn service_running(service: &Service) -> bool {
@@ -439,7 +449,9 @@ fn backup_service() -> io::Result<()> {
         return Ok(());
     }
     let start = get_dword(HKEY_LOCAL_MACHINE, SERVICE_KEY, "Start").unwrap_or(2);
-    let (_manager, service) = open_service(SERVICE_QUERY_STATUS)?;
+    let Some((_manager, service)) = open_service(SERVICE_QUERY_STATUS)? else {
+        return Ok(());
+    };
     set_dword(HKEY_LOCAL_MACHINE, STATE_KEY, START_VALUE, start)?;
     set_dword(
         HKEY_LOCAL_MACHINE,
@@ -465,11 +477,12 @@ pub fn install() -> io::Result<()> {
     let launch = format!("\"{}\"", target.display());
 
     backup_service()?;
-    let (_manager, service) = open_service(
+    if let Some((_manager, service)) = open_service(
         SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
-    )?;
-    set_service_start(&service, START_DISABLED)?;
-    stop_service(&service);
+    )? {
+        set_service_start(&service, START_DISABLED)?;
+        stop_service(&service);
+    }
 
     if get_string(HKEY_LOCAL_MACHINE, STATE_KEY, TASKS_VALUE).is_none() {
         let tasks = nvidia_tasks();
@@ -655,35 +668,37 @@ fn stop_running() {
             .position(|unit| *unit == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-        if pid != current && pid != 0 && name.eq_ignore_ascii_case(EXE_NAME) {
-            if let Ok(handle) = unsafe {
+        if pid != current
+            && pid != 0
+            && name.eq_ignore_ascii_case(EXE_NAME)
+            && let Ok(handle) = unsafe {
                 OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
                     false,
                     pid,
                 )
-            } {
-                let mut buffer = [0u16; MAX_PATH as usize];
-                let mut size = buffer.len() as u32;
-                let resolved = unsafe {
-                    QueryFullProcessImageNameW(
-                        handle,
-                        PROCESS_NAME_WIN32,
-                        PWSTR(buffer.as_mut_ptr()),
-                        &mut size,
-                    )
-                };
-                if resolved.is_ok()
-                    && installed_image(
-                        &PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])),
-                        &directory,
-                    )
-                {
-                    let _ = unsafe { TerminateProcess(handle, 1) };
-                    let _ = unsafe { WaitForSingleObject(handle, EXIT_WAIT_MS) };
-                }
-                let _ = unsafe { CloseHandle(handle) };
             }
+        {
+            let mut buffer = [0u16; MAX_PATH as usize];
+            let mut size = buffer.len() as u32;
+            let resolved = unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buffer.as_mut_ptr()),
+                    &mut size,
+                )
+            };
+            if resolved.is_ok()
+                && installed_image(
+                    &PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])),
+                    &directory,
+                )
+            {
+                let _ = unsafe { TerminateProcess(handle, 1) };
+                let _ = unsafe { WaitForSingleObject(handle, EXIT_WAIT_MS) };
+            }
+            let _ = unsafe { CloseHandle(handle) };
         }
         more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
@@ -707,11 +722,13 @@ pub fn uninstall() -> io::Result<()> {
     if let Some(start) = get_dword(HKEY_LOCAL_MACHINE, STATE_KEY, START_VALUE) {
         let was_running =
             get_dword(HKEY_LOCAL_MACHINE, STATE_KEY, RUNNING_VALUE).is_some_and(|value| value == 1);
-        let (_manager, service) =
-            open_service(SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS)?;
-        set_service_start(&service, start)?;
-        if was_running && !service_running(&service) {
-            let _ = unsafe { StartServiceW(service.0, None) };
+        if let Some((_manager, service)) =
+            open_service(SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS)?
+        {
+            set_service_start(&service, start)?;
+            if was_running && !service_running(&service) {
+                let _ = unsafe { StartServiceW(service.0, None) };
+            }
         }
     }
     if let Some(tasks) = get_string(HKEY_LOCAL_MACHINE, STATE_KEY, TASKS_VALUE) {
@@ -813,6 +830,16 @@ pub fn run_elevated(flag: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_service_is_passed_over() {
+        let refused = |code: windows::Win32::Foundation::WIN32_ERROR| {
+            unless_missing::<()>(Err(windows::core::Error::from(code.to_hresult())))
+        };
+        assert!(matches!(refused(ERROR_SERVICE_DOES_NOT_EXIST), Ok(None)));
+        assert!(refused(windows::Win32::Foundation::ERROR_ACCESS_DENIED).is_err());
+        assert!(matches!(unless_missing(Ok(7)), Ok(Some(7))));
+    }
 
     #[test]
     fn the_logon_task_runs_the_app_with_the_highest_rights_of_its_user() {

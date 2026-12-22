@@ -1,6 +1,6 @@
 use std::fmt::Debug;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -24,6 +24,7 @@ pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+#[inline]
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -40,25 +41,44 @@ pub fn write(area: &str, text: &str) {
     };
     let thread = std::thread::current();
     let line = line(area, thread.name().unwrap_or(UNNAMED_THREAD), text);
-    append(directory, &line);
+    append(directory, line);
 }
 
 fn line(area: &str, thread: &str, text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("{} [{area}] ({thread}) {text}", timestamp())
+    let mut line = format!("{} [{area}] ({thread}) ", timestamp());
+    line.reserve(text.len() + 1);
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
-fn append(directory: &Path, line: &str) {
-    if fs::create_dir_all(directory).is_err() {
-        return;
-    }
+fn open_log(file: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(file)
+}
+
+fn append(directory: &Path, mut line: String) {
     let file = directory.join(FILE);
-    if fs::metadata(&file).is_ok_and(|meta| meta.len() > LIMIT) {
+    let opened = open_log(&file).or_else(|_| {
+        fs::create_dir_all(directory)?;
+        open_log(&file)
+    });
+    let Ok(mut out) = opened else {
+        return;
+    };
+    if out.metadata().is_ok_and(|meta| meta.len() > LIMIT) {
+        drop(out);
         fs::rename(&file, directory.join(format!("{FILE}{ROTATED_SUFFIX}"))).ok();
+        let Ok(fresh) = open_log(&file) else {
+            return;
+        };
+        out = fresh;
     }
-    if let Ok(mut out) = OpenOptions::new().create(true).append(true).open(&file) {
-        writeln!(out, "{line}").ok();
-    }
+    line.push('\n');
+    out.write_all(line.as_bytes()).ok();
 }
 
 #[macro_export]
@@ -160,11 +180,29 @@ mod tests {
     }
 
     #[test]
+    fn words_are_joined_the_way_collecting_them_would() {
+        for text in ["", "  ", "one", " a\r\n b\u{a0}c\t", "Запись  «файл»\n"] {
+            let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = line("app", "main", text);
+            assert_eq!(line.split_once("] (main) ").unwrap().1, joined);
+        }
+    }
+
+    #[test]
+    fn a_missing_folder_is_created_and_lines_are_added_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let logs = directory.path().join("deep").join("logs");
+        append(&logs, "one".to_owned());
+        append(&logs, "two".to_owned());
+        assert_eq!(fs::read_to_string(logs.join(FILE)).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
     fn a_full_log_is_rotated_once() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join(FILE);
         fs::write(&file, vec![b'x'; LIMIT as usize + 1]).unwrap();
-        append(directory.path(), "fresh");
+        append(directory.path(), "fresh".to_owned());
         assert_eq!(fs::read_to_string(&file).unwrap(), "fresh\n");
         assert!(
             directory

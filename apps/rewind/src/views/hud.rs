@@ -240,7 +240,9 @@ impl Shown {
         } else {
             Vec::new()
         };
-        let stats = stats_of(rewind);
+        let stats = (part == OverlayPart::Stats)
+            .then(|| stats_of(rewind))
+            .flatten();
         Self {
             toasts,
             recording: rewind.recording.map(|elapsed| elapsed.as_secs()),
@@ -515,17 +517,16 @@ impl Hud {
             .collect()
     }
 
-    fn stats(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
-        let rewind = self.state.read(cx);
-        let interface = &rewind.settings.interface;
+    fn stats(&self, p: &Palette) -> Option<AnyElement> {
+        let interface = &self.shown.interface;
         let color = font_color(interface.stats_font_color, p);
-        let (entries, graph) = stats_of(rewind)?;
-        let entries = entries.into_iter().map(|(name, value)| {
+        let (entries, graph) = self.shown.stats.as_ref()?;
+        let entries = entries.iter().map(|(name, value)| {
             div()
                 .flex()
                 .gap(px(6.0))
-                .child(div().text_color(p.stats_label).child(name))
-                .child(div().text_color(color).child(value))
+                .child(div().text_color(p.stats_label).child(*name))
+                .child(div().text_color(color).child(value.clone()))
         });
         let bars = (!graph.is_empty()).then(|| {
             div()
@@ -534,7 +535,7 @@ impl Hud {
                 .items_end()
                 .h(px(GRAPH_HEIGHT))
                 .children(
-                    bar_heights(&graph)
+                    bar_heights(graph)
                         .into_iter()
                         .map(|height| div().w(px(GRAPH_BAR)).h(px(height)).bg(color)),
                 )
@@ -581,7 +582,7 @@ impl Render for Hud {
                 layer.child(toasts)
             }
             OverlayPart::Indicators => layer.children(self.indicators(&p, cx)),
-            OverlayPart::Stats | OverlayPart::Panel => layer.children(self.stats(&p, cx)),
+            OverlayPart::Stats | OverlayPart::Panel => layer.children(self.stats(&p)),
         }
     }
 }

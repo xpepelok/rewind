@@ -84,6 +84,12 @@ pub struct VideoFormat {
     pub sequence_header: Vec<u8>,
 }
 
+impl VideoFormat {
+    pub fn shares_track_with(&self, other: &Self) -> bool {
+        (self.codec, self.width, self.height) == (other.codec, other.width, other.height)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioFormat {
     pub sample_rate: u32,

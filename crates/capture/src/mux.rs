@@ -200,7 +200,7 @@ fn prepare(
     let sample = sample(
         frame.pts - layout.origin,
         duration,
-        frame.keyframe,
+        frame.keyframe(),
         frame.size(),
         |into| clip.fill(frame, into),
     )?;
@@ -222,7 +222,7 @@ fn produce(clip: &Clip, layout: &Layout, mut emit: impl FnMut(Result<Prepared>) 
     for (position, frame) in clip.video.iter().enumerate() {
         for (index, (track, cursor)) in clip.audio.iter().zip(cursors.iter_mut()).enumerate() {
             while let Some(sound) = track.get(*cursor).filter(|sound| sound.pts <= frame.pts) {
-                if !send(Track::Audio(index), sound, sound.duration) {
+                if !send(Track::Audio(index), sound, sound.duration()) {
                     return;
                 }
                 *cursor += 1;
@@ -230,19 +230,19 @@ fn produce(clip: &Clip, layout: &Layout, mut emit: impl FnMut(Result<Prepared>) 
         }
         let duration = match clip.video.get(position + 1) {
             Some(next) if next.pts > frame.pts => next.pts - frame.pts,
-            _ => frame.duration,
+            Some(_) => frame.duration(),
+            None => clip.end - frame.pts,
         };
         if !send(Track::Video, frame, duration) {
             return;
         }
     }
-    let last = clip
-        .video
-        .last()
-        .map_or(i64::MIN, |frame| frame.pts + frame.duration);
     for (index, (track, cursor)) in clip.audio.iter().zip(cursors).enumerate() {
-        for sound in track[cursor..].iter().take_while(|sound| sound.pts <= last) {
-            if !send(Track::Audio(index), sound, sound.duration) {
+        for sound in track[cursor..]
+            .iter()
+            .take_while(|sound| sound.pts <= clip.end)
+        {
+            if !send(Track::Audio(index), sound, sound.duration()) {
                 return;
             }
         }

@@ -27,7 +27,7 @@ fn global(bytes: &[u8]) -> Option<HGLOBAL> {
     Some(memory)
 }
 
-pub fn dib(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+fn dib_header(width: u32, height: u32) -> Vec<u8> {
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: width as i32,
@@ -38,13 +38,29 @@ pub fn dib(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
         biSizeImage: width * height * 4,
         ..Default::default()
     };
-    let mut out = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + rgba.len());
+    let pixels = width as usize * height as usize * 4;
+    let mut out = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + pixels);
     out.extend_from_slice(unsafe {
         std::slice::from_raw_parts(
             (&header as *const BITMAPINFOHEADER).cast::<u8>(),
             size_of::<BITMAPINFOHEADER>(),
         )
     });
+    out
+}
+
+pub fn dib_of_bgra(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = dib_header(width, height);
+    let row = (width as usize * 4).max(1);
+    let lines = bgra.len().min(row * height as usize);
+    for line in bgra[..lines].rchunks_exact(row) {
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+pub fn dib(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = dib_header(width, height);
     let row = width as usize * 4;
     for line in (0..height as usize).rev() {
         for pixel in rgba[line * row..(line + 1) * row].as_chunks::<4>().0 {
@@ -112,21 +128,16 @@ pub fn copy_image(png: &[u8]) -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .to_rgba8();
     let (width, height) = decoded.dimensions();
-    let bitmap = dib(decoded.as_raw(), width, height);
-    let mut opened = false;
-    for _ in 0..OPEN_ATTEMPTS {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(OPEN_BACKOFF);
-    }
-    if !opened {
+    copy_bitmap(&dib(decoded.as_raw(), width, height), png)
+}
+
+pub fn copy_bitmap(bitmap: &[u8], png: &[u8]) -> Result<(), String> {
+    if !open() {
         return Err("буфер обмена занят другой программой".to_owned());
     }
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     let written = unsafe { EmptyClipboard() }.is_ok()
-        && put(CF_DIB, &bitmap)
+        && put(CF_DIB, bitmap)
         && (png_format == 0 || put(png_format, png));
     let _ = unsafe { CloseClipboard() };
     if written {
@@ -147,6 +158,25 @@ mod tests {
         let header = size_of::<BITMAPINFOHEADER>();
         assert_eq!(out.len(), header + 8);
         assert_eq!(&out[header..], &[7, 6, 5, 8, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn screen_pixels_make_the_same_dib_as_the_decoded_picture() {
+        let (width, height) = (5u32, 3u32);
+        let rgba: Vec<u8> = (0..width * height * 4).map(|n| (n * 7) as u8).collect();
+        let mut bgra = rgba.clone();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let expected: Vec<u8> = (0..height as usize)
+            .rev()
+            .flat_map(|line| rgba[line * 20..(line + 1) * 20].as_chunks::<4>().0)
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+            .collect();
+        let out = dib(&rgba, width, height);
+        assert_eq!(out[size_of::<BITMAPINFOHEADER>()..], expected);
+        assert_eq!(dib_of_bgra(&bgra, width, height), out);
+        assert_eq!(dib_of_bgra(&[], 0, 0).len(), size_of::<BITMAPINFOHEADER>());
     }
 }
 

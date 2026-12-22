@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
@@ -23,6 +23,7 @@ const TICKS_PER_SECOND: u64 = 10_000_000;
 const WINDOW: Duration = Duration::from_secs(30);
 const GRAPH: usize = 90;
 const STALE: u64 = TICKS_PER_SECOND * 4;
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 const LONGEST_FRAME: u64 = TICKS_PER_SECOND * 2;
 
 const KERNEL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
@@ -65,6 +66,11 @@ impl Track {
 static TARGET: AtomicU32 = AtomicU32::new(0);
 static TRACK: Mutex<Option<Track>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn too_early(refused: Option<Instant>, now: Instant) -> bool {
+    refused.is_some_and(|at| now.saturating_duration_since(at) < RETRY_AFTER)
+}
 
 fn milliseconds(ticks: u32) -> f32 {
     ticks as f32 * 1000.0 / TICKS_PER_SECOND as f32
@@ -78,27 +84,29 @@ fn rate(ticks: f64) -> u32 {
 }
 
 pub fn summarize(gaps: &[(u64, u32)], now: u64) -> Option<Frames> {
-    let recent: Vec<u32> = gaps
+    let (sum, count) = gaps
         .iter()
         .filter(|(at, _)| now.saturating_sub(*at) <= TICKS_PER_SECOND)
-        .map(|(_, gap)| *gap)
-        .collect();
-    if recent.is_empty() {
+        .fold((0u64, 0u64), |(sum, count), (_, gap)| {
+            (sum + u64::from(*gap), count + 1)
+        });
+    if count == 0 {
         return None;
     }
-    let mean = |values: &[u32]| {
-        values.iter().map(|gap| f64::from(*gap)).sum::<f64>() / values.len() as f64
-    };
-    let mut sorted: Vec<u32> = gaps.iter().map(|(_, gap)| *gap).collect();
-    sorted.sort_unstable_by(|a, b| b.cmp(a));
-    let low = |share: usize| {
-        let count = sorted.len() / share;
-        (count > 0).then(|| rate(mean(&sorted[..count])))
+    let mean = sum as f64 / count as f64;
+    let mut slowest: Vec<u32> = gaps.iter().map(|(_, gap)| *gap).collect();
+    let mut low = |share: usize| {
+        let count = slowest.len() / share;
+        (count > 0).then(|| {
+            slowest.select_nth_unstable_by(count - 1, |a, b| b.cmp(a));
+            let sum: u64 = slowest[..count].iter().map(|gap| u64::from(*gap)).sum();
+            rate(sum as f64 / count as f64)
+        })
     };
     let from = gaps.len().saturating_sub(GRAPH);
     Some(Frames {
-        fps: rate(mean(&recent)),
-        frame_ms: milliseconds(mean(&recent).round() as u32),
+        fps: rate(mean),
+        frame_ms: milliseconds(mean.round() as u32),
         low_1: low(100),
         low_01: low(1000),
         graph: gaps[from..]
@@ -213,6 +221,11 @@ fn consume() {
 }
 
 pub fn want(wanted: bool) {
+    if !wanted {
+        *REFUSED.lock() = None;
+    } else if too_early(*REFUSED.lock(), Instant::now()) {
+        return;
+    }
     if RUNNING.swap(wanted, Ordering::AcqRel) == wanted {
         return;
     }
@@ -232,6 +245,7 @@ pub fn want(wanted: bool) {
         }
         Err(code) => {
             trace!(AREA, "FAILED start the frame trace, code {code:?}");
+            *REFUSED.lock() = Some(Instant::now());
             RUNNING.store(false, Ordering::Release);
         }
     }
@@ -242,13 +256,16 @@ pub fn follow(process: u32) {
 }
 
 pub fn read() -> Option<Frames> {
-    let track = TRACK.lock();
-    let track = track.as_ref()?;
-    if now().saturating_sub(track.last) > STALE {
-        return None;
-    }
-    let gaps: Vec<(u64, u32)> = track.frames.iter().copied().collect();
-    summarize(&gaps, track.last)
+    let (gaps, last) = {
+        let track = TRACK.lock();
+        let track = track.as_ref()?;
+        if now().saturating_sub(track.last) > STALE {
+            return None;
+        }
+        let gaps: Vec<(u64, u32)> = track.frames.iter().copied().collect();
+        (gaps, track.last)
+    };
+    summarize(&gaps, last)
 }
 
 fn now() -> u64 {
@@ -259,6 +276,14 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_trace_is_tried_again_after_a_pause() {
+        let refused = Instant::now();
+        assert!(!too_early(None, refused));
+        assert!(too_early(Some(refused), refused + Duration::from_secs(1)));
+        assert!(!too_early(Some(refused), refused + RETRY_AFTER));
+    }
 
     const FRAME_60: u32 = (TICKS_PER_SECOND / 60) as u32;
 
@@ -293,6 +318,58 @@ mod tests {
         let gaps = steady(100, FRAME_60);
         let later = gaps.last().unwrap().0 + TICKS_PER_SECOND * 3;
         assert_eq!(summarize(&gaps, later), None);
+    }
+
+    fn summarize_by_sorting(gaps: &[(u64, u32)], now: u64) -> Option<Frames> {
+        let recent: Vec<u32> = gaps
+            .iter()
+            .filter(|(at, _)| now.saturating_sub(*at) <= TICKS_PER_SECOND)
+            .map(|(_, gap)| *gap)
+            .collect();
+        if recent.is_empty() {
+            return None;
+        }
+        let mean = |values: &[u32]| {
+            values.iter().map(|gap| f64::from(*gap)).sum::<f64>() / values.len() as f64
+        };
+        let mut sorted: Vec<u32> = gaps.iter().map(|(_, gap)| *gap).collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let low = |share: usize| {
+            let count = sorted.len() / share;
+            (count > 0).then(|| rate(mean(&sorted[..count])))
+        };
+        let from = gaps.len().saturating_sub(GRAPH);
+        Some(Frames {
+            fps: rate(mean(&recent)),
+            frame_ms: milliseconds(mean(&recent).round() as u32),
+            low_1: low(100),
+            low_01: low(1000),
+            graph: gaps[from..]
+                .iter()
+                .map(|(_, gap)| milliseconds(*gap))
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn the_summary_matches_a_full_sort_of_the_frames() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for count in [0, 1, 99, 100, 101, 999, 1000, 4321, 15_000] {
+            let mut at = 0u64;
+            let gaps: Vec<(u64, u32)> = (0..count)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let gap = 1 + (seed % (LONGEST_FRAME >> (seed >> 60))) as u32;
+                    at += u64::from(gap);
+                    (at, gap)
+                })
+                .collect();
+            for now in [at, at + TICKS_PER_SECOND / 2, at + TICKS_PER_SECOND * 3] {
+                assert_eq!(summarize(&gaps, now), summarize_by_sorting(&gaps, now));
+            }
+        }
     }
 
     #[test]
@@ -337,7 +414,8 @@ mod tests {
     #[ignore = "needs administrator rights and something drawing on screen"]
     fn presents_of_a_running_program_are_seen() {
         use std::collections::HashMap;
-        static SEEN: Mutex<Option<HashMap<(u32, u32, u16), u32>>> = Mutex::new(None);
+        type Seen = HashMap<(u32, u32, u16), u32>;
+        static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
         unsafe extern "system" fn count(record: *mut EVENT_RECORD) {
             let header = unsafe { &(*record).EventHeader };
             *SEEN
@@ -369,7 +447,7 @@ mod tests {
         reader.join().unwrap();
         let seen = SEEN.lock().take().unwrap_or_default();
         let mut rows: Vec<_> = seen.into_iter().collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.1));
         for ((process, provider, id), count) in
             rows.iter().filter(|row| row.0.2 == KERNEL_PRESENT).take(20)
         {

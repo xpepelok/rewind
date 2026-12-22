@@ -385,6 +385,9 @@ impl Overlay {
         if order.is_empty() || self.selected.len() < order.len() {
             return false;
         }
+        if self.selected.as_slice() == order {
+            return true;
+        }
         let selected: HashSet<&PathBuf> = self.selected.iter().collect();
         order.iter().all(|path| selected.contains(path))
     }

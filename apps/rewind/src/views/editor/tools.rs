@@ -352,6 +352,10 @@ impl Editor {
         }
     }
 
+    pub(super) fn has_effects(&self) -> bool {
+        !(self.edit.mutes.is_empty() && self.edit.blurs.is_empty() && self.edit.strokes.is_empty())
+    }
+
     fn items(&self) -> Vec<Item> {
         (0..self.edit.mutes.len())
             .map(Item::Mute)
@@ -452,10 +456,12 @@ impl Editor {
             self.edit.mix.gains().0
         };
         let silenced = self.edit.muted_at(self.now());
-        let muted = gain <= 0.0 || silenced;
-        let volume = gain.min(1.0);
+        let muted = gain <= 0.0 || silenced || self.listening.gain() <= 0.0;
+        let level = self.listening.gain();
+        let volume = gain.min(1.0) * level;
         let mix = self.edit.mix;
-        if self.preview_audio != Some((mix, silenced)) {
+        let wanted = Some((mix, silenced, self.listening));
+        if self.preview_audio != wanted {
             player.set_volume(f64::from(volume));
             player.set_muted(muted);
             player.set_tracks(
@@ -464,12 +470,12 @@ impl Editor {
                         if silenced {
                             0.0
                         } else {
-                            f64::from(mix.track_gain(track))
+                            f64::from(mix.track_gain(track).min(1.0) * level)
                         }
                     })
                     .collect(),
             );
-            self.preview_audio = Some((mix, silenced));
+            self.preview_audio = wanted;
         }
     }
 
@@ -559,9 +565,10 @@ impl Editor {
                     let far = stroke.points.last().is_none_or(|last| {
                         (last.0 - unit.0).abs() + (last.1 - unit.1).abs() > POINT_STEP
                     });
-                    if far {
-                        stroke.points.push(unit);
+                    if !far {
+                        return true;
                     }
+                    stroke.points.push(unit);
                 }
             }
             StageDrag::Crop(corner) => {
@@ -593,10 +600,17 @@ impl Editor {
         true
     }
 
-    pub(super) fn on_stage_up(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_stage_up(
+        &mut self,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.stage_drag.take() == Some(StageDrag::Press) {
             self.selected = None;
-            self.toggle_play(cx);
+            self.click_stage(clicks, window, cx);
+        } else {
+            self.before_click = None;
         }
     }
 
@@ -794,6 +808,34 @@ impl Editor {
             .into_any_element()
     }
 
+    pub(super) fn speed_picker(&self, cx: &mut Context<Self>) -> Dropdown {
+        let speed_index = SPEEDS
+            .iter()
+            .position(|speed| (*speed - self.edit.speed).abs() < f32::EPSILON)
+            .unwrap_or(DEFAULT_SPEED);
+        let names = SPEEDS
+            .iter()
+            .map(|speed| SharedString::from(format!("{speed}x")))
+            .collect();
+        let entity = cx.entity();
+        Dropdown::new("speed", names, speed_index)
+            .shown(self.shown(Picker::Speed, cx))
+            .on_toggle({
+                let entity = entity.clone();
+                move |window, cx| {
+                    entity.update(cx, |editor, cx| {
+                        editor.toggle_picker(Picker::Speed, window, cx)
+                    })
+                }
+            })
+            .on_select(move |index, window, cx| {
+                entity.update(cx, |editor, cx| {
+                    editor.set_speed(index, cx);
+                    editor.close_picker(window, cx);
+                })
+            })
+    }
+
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette();
         let tool_button = |id: &'static str, text: &'static str, active: bool| {
@@ -809,31 +851,7 @@ impl Editor {
                 &p,
             )
         };
-        let speed_index = SPEEDS
-            .iter()
-            .position(|speed| (*speed - self.edit.speed).abs() < f32::EPSILON)
-            .unwrap_or(DEFAULT_SPEED);
-        let names = SPEEDS
-            .iter()
-            .map(|speed| SharedString::from(format!("{speed}x")))
-            .collect();
-        let entity = cx.entity();
-        let speed = Dropdown::new("speed", names, speed_index)
-            .shown(self.shown(Picker::Speed, cx))
-            .on_toggle({
-                let entity = entity.clone();
-                move |window, cx| {
-                    entity.update(cx, |editor, cx| {
-                        editor.toggle_picker(Picker::Speed, window, cx)
-                    })
-                }
-            })
-            .on_select(move |index, window, cx| {
-                entity.update(cx, |editor, cx| {
-                    editor.set_speed(index, cx);
-                    editor.close_picker(window, cx);
-                })
-            });
+        let speed = self.speed_picker(cx);
         let cropping = self.tool == Tool::Crop;
         let drawing = self.tool == Tool::Draw;
         let swatches = drawing.then(|| {

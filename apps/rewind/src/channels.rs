@@ -14,6 +14,7 @@ use youtube::{
 use crate::assets::Icon;
 use crate::platform::http;
 use crate::state::{Rewind, UiEvent};
+use crate::watchdog;
 
 const POLL: Duration = Duration::from_millis(250);
 const PROFILE_MOVE_ATTEMPTS: u32 = 6;
@@ -133,6 +134,7 @@ pub mod text {
 
 pub struct YouTube {
     pub directory: PathBuf,
+    logs: PathBuf,
     pub accounts: Accounts,
     pub history: History,
     pub queue: Queue,
@@ -186,7 +188,7 @@ impl Live {
 }
 
 impl YouTube {
-    pub fn load(directory: PathBuf) -> Self {
+    pub fn load(directory: PathBuf, logs: PathBuf) -> Self {
         let mut queue = Queue::load(&directory);
         queue.reclaim_interrupted();
         discard_partial_videos(&directory.join(VIDEOS_DIR));
@@ -195,6 +197,7 @@ impl YouTube {
             history: History::load(&directory),
             queue,
             directory,
+            logs,
             signing_in: false,
             sign_in: None,
             supported: youtube::session::is_supported(),
@@ -257,9 +260,30 @@ impl YouTube {
     }
 
     fn save(&self) {
-        self.accounts.save(&self.directory).ok();
-        self.history.save(&self.directory).ok();
-        self.queue.save(&self.directory).ok();
+        self.report("аккаунты", self.accounts.save(&self.directory));
+        self.report("историю", self.history.save(&self.directory));
+        self.save_queue();
+    }
+
+    fn save_queue(&self) {
+        self.report("очередь", self.queue.save(&self.directory));
+    }
+
+    fn report(&self, what: &str, saved: std::io::Result<()>) {
+        if let Err(error) = saved {
+            watchdog::log(
+                &self.logs,
+                &format!("Не удалось сохранить {what} YouTube: {error}"),
+            );
+        }
+    }
+
+    pub fn files_in_use(&self) -> impl Iterator<Item = &PathBuf> {
+        self.queue
+            .tasks
+            .iter()
+            .filter(|task| task.state.is_active() || self.uploads.contains_key(&task.id))
+            .flat_map(|task| std::iter::once(&task.source).chain(&task.settings.delete_source))
     }
 }
 
@@ -709,6 +733,7 @@ impl Rewind {
     }
 
     pub fn pump_uploads(&mut self, cx: &mut Context<Self>) {
+        self.guard_files();
         for account in self.youtube.queue.waiting_accounts() {
             if self.player_open(&account) {
                 self.wait_for_player(cx);
@@ -731,12 +756,17 @@ impl Rewind {
         self.watch_uploads(cx);
     }
 
-    fn next_upload(&mut self, account: &str) -> Option<(youtube::Task, Live)> {
+    fn next_upload(
+        &mut self,
+        account: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(youtube::Task, Live)> {
         let task = self.youtube.queue.next_waiting_for(account).cloned()?;
         self.youtube.queue.start(&task.id);
-        self.youtube.save();
+        self.youtube.save_queue();
         let live = Live::new();
         self.youtube.uploads.insert(task.id.clone(), live.clone());
+        cx.notify();
         Some((task, live))
     }
 
@@ -750,7 +780,7 @@ impl Rewind {
             .clone();
         cx.spawn(async move |this, cx| {
             while let Ok(Some((task, live))) =
-                this.update(cx, |rewind, _| rewind.next_upload(&account))
+                this.update(cx, |rewind, cx| rewind.next_upload(&account, cx))
             {
                 let directory = directory.clone();
                 let job = task.clone();
@@ -816,7 +846,7 @@ impl Rewind {
             advanced |= before != self.youtube.queue.get(id).map(|task| task.stage);
         }
         if advanced {
-            self.youtube.save();
+            self.youtube.save_queue();
         }
         if changed {
             cx.notify();
@@ -993,14 +1023,7 @@ impl Rewind {
                 .await;
             this.update(cx, |rewind, cx| {
                 rewind.youtube.managing.remove(&video);
-                let left = rewind.youtube.fetchers.get_mut(&account).map(|count| {
-                    *count = count.saturating_sub(1);
-                    *count
-                });
-                if left == Some(0) {
-                    rewind.youtube.fetchers.remove(&account);
-                }
-                rewind.release_browser(&account, cx);
+                rewind.leave_browser(&account, cx);
                 done(rewind, outcome, cx);
                 cx.notify();
             })
@@ -1136,6 +1159,16 @@ impl Rewind {
         );
     }
 
+    fn leave_browser(&mut self, account: &str, cx: &mut Context<Self>) {
+        if let Some(count) = self.youtube.fetchers.get_mut(account) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.youtube.fetchers.remove(account);
+            }
+        }
+        self.release_browser(account, cx);
+    }
+
     fn release_browser(&mut self, account: &str, cx: &mut Context<Self>) {
         if self.youtube.workers.contains_key(account) || self.youtube.fetchers.contains_key(account)
         {
@@ -1266,14 +1299,7 @@ impl Rewind {
                 .await;
             this.update(cx, |rewind, cx| {
                 rewind.youtube.fetching.remove(&video);
-                let left = rewind.youtube.fetchers.get_mut(&account).map(|count| {
-                    *count = count.saturating_sub(1);
-                    *count
-                });
-                if left == Some(0) {
-                    rewind.youtube.fetchers.remove(&account);
-                }
-                rewind.release_browser(&account, cx);
+                rewind.leave_browser(&account, cx);
                 rewind.youtube.generation += 1;
                 match outcome {
                     Ok(()) => cx.emit(UiEvent::OpenVideo(destination)),
@@ -1372,6 +1398,31 @@ impl Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_state_that_cannot_be_saved_is_written_to_the_log() {
+        let folder = tempfile::tempdir().expect("folder");
+        let logs = folder.path().join("logs");
+        let written = || {
+            std::fs::read_dir(&logs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+                .collect::<String>()
+        };
+        let state = folder.path().join("youtube");
+        let youtube = YouTube::load(state.clone(), logs.clone());
+        youtube.save();
+        assert_eq!(written(), "");
+        let blocked = YouTube::load(folder.path().join("blocked"), logs.clone());
+        std::fs::write(folder.path().join("blocked"), "a file").expect("block the folder");
+        blocked.save();
+        let log = written();
+        assert_eq!(log.lines().count(), 3, "{log}");
+        assert!(log.contains("Не удалось сохранить очередь YouTube"));
+        assert!(!log.contains("blocked"), "{log}");
+    }
 
     fn entry(video_id: &str, title: &str) -> HistoryEntry {
         HistoryEntry {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use gpui::{
     Point, SharedString, Window, div, img, prelude::*, px, uniform_list,
 };
 use rewind_config::{Gallery, GalleryKind, GallerySort};
-use youtube::TaskState;
+use youtube::{FailureNote, TaskState};
 
 use crate::assets::{Icon, icon};
 use crate::channels::text as yt;
@@ -22,7 +23,7 @@ use crate::ui::{
 };
 use crate::views::editor::bulk_settings;
 use crate::views::gallery_pick::card_probe;
-use crate::views::overlay::{GalleryView, Overlay, Page};
+use crate::views::overlay::{GalleryView, Overlay, PROBE_REFRESH, Page};
 use crate::views::published::Published;
 
 pub const HOME_STRIP: &str = "thumb";
@@ -179,6 +180,20 @@ fn age(modified: SystemTime) -> String {
             youtube::iso_date(seconds)
         }
     }
+}
+
+const RETRY_WARNING: &str = "Загрузка оборвалась в самом конце: видео уже может быть на канале. Сначала проверьте YouTube Studio.";
+const LOST_CONTACT: [&str; 6] = [
+    "youtube.error.protocol",
+    "youtube.error.timeout",
+    "youtube.error.browserLaunch",
+    "youtube.error.io",
+    "youtube.error.interrupted",
+    "youtube.error.network",
+];
+
+fn may_be_published(note: &FailureNote) -> bool {
+    !note.worth_retrying() && LOST_CONTACT.contains(&note.key.as_str())
 }
 
 impl Overlay {
@@ -957,7 +972,7 @@ impl Overlay {
 
     pub fn delete_layer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = cx.palette();
-        let paths = self.confirm_delete.clone()?;
+        let paths = self.confirm_delete.as_ref()?;
         let (title, name) = match paths.as_slice() {
             [single] => (
                 if is_video(single) {
@@ -1022,9 +1037,11 @@ impl Overlay {
                                     )
                                     .on_click(cx.listener(
                                         move |overlay, _, window, cx| {
-                                            overlay.confirm_delete = None;
-                                            let paths = paths.clone();
-                                            overlay.selected.retain(|path| !paths.contains(path));
+                                            let Some(paths) = overlay.confirm_delete.take() else {
+                                                return;
+                                            };
+                                            let doomed: HashSet<&PathBuf> = paths.iter().collect();
+                                            overlay.selected.retain(|path| !doomed.contains(path));
                                             let gone: Vec<PathBuf> = paths
                                                 .iter()
                                                 .filter(|path| {
@@ -1045,6 +1062,73 @@ impl Overlay {
         )
     }
 
+    pub fn retry_layer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.confirm_retry.clone()?;
+        let p = cx.palette();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(alpha(p.stage, 0.55))
+                .occlude()
+                .child(
+                    div()
+                        .w(px(PANEL_WIDTH - GUTTER * 4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .p(px(20.0))
+                        .bg(p.panel)
+                        .shadow(p.toast_shadow())
+                        .child(label("Загрузить ещё раз?", p.text))
+                        .child(hint(RETRY_WARNING, &p))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(10.0))
+                                .child(
+                                    button(
+                                        "retry-cancel",
+                                        "Отмена",
+                                        ButtonKind::Secondary,
+                                        true,
+                                        &p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |overlay, _, _, cx| {
+                                            overlay.confirm_retry = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button(
+                                        "retry-confirm",
+                                        "Повторить",
+                                        ButtonKind::Primary,
+                                        true,
+                                        &p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |overlay, _, _, cx| {
+                                            overlay.confirm_retry = None;
+                                            overlay.state.update(cx, |rewind, cx| {
+                                                rewind.retry_upload(&id, cx)
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub fn youtube_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette();
         let rewind = self.state.read(cx);
@@ -1053,6 +1137,12 @@ impl Overlay {
         let signing_in = channels.signing_in;
         let active = channels.accounts.active().map(|account| account.id.clone());
         let accounts = channels.accounts.accounts.clone();
+        let faces = self
+            .faces
+            .get((), Some(PROBE_REFRESH), Instant::now(), |()| {
+                Rc::new(accounts.iter().map(Avatar::of).collect())
+            })
+            .clone();
         let tasks: Vec<youtube::Task> = channels.queue.visible().into_iter().cloned().collect();
         let key = (
             channels.generation,
@@ -1113,7 +1203,7 @@ impl Overlay {
                     .child(hint("Для публикации нужен Chrome, Chromium или Edge.", &p)),
             );
         }
-        for (index, account) in accounts.iter().enumerate() {
+        for (index, (account, face)) in accounts.iter().zip(faces.iter()).enumerate() {
             let id = account.id.clone();
             let remove_id = account.id.clone();
             let is_active = active.as_deref() == Some(account.id.as_str());
@@ -1134,7 +1224,7 @@ impl Overlay {
                     .py(px(10.0))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover))
-                    .child(avatar(&Avatar::of(account), AVATAR, &p))
+                    .child(avatar(face, AVATAR, &p))
                     .child(
                         div()
                             .flex_1()
@@ -1217,6 +1307,7 @@ impl Overlay {
                     (false, "Отменить")
                 };
                 let show_action = task.state.is_active() || retryable;
+                let doubtful = task.failure_note().is_some_and(may_be_published);
                 page = page.child(
                     div()
                         .flex()
@@ -1245,6 +1336,11 @@ impl Overlay {
                                             .child(action_label)
                                             .on_click(cx.listener(move |overlay, _, _, cx| {
                                                 let id = id.clone();
+                                                if doubtful {
+                                                    overlay.confirm_retry = Some(id);
+                                                    cx.notify();
+                                                    return;
+                                                }
                                                 overlay.state.update(cx, |rewind, cx| {
                                                     if action {
                                                         rewind.retry_upload(&id, cx);
@@ -1421,7 +1517,7 @@ impl Overlay {
         let available = rewind.release.is_some();
         let busy = stage == Stage::Downloading;
         let note = if installed {
-            "Rewind скачает новую версию со страницы релизов на GitHub, установит её и перезапустится. Идущая запись и загрузки на YouTube будут прерваны."
+            "Rewind скачает новую версию со страницы релизов на GitHub, установит её и перезапустится. Идущая запись будет прервана. Пока видео загружаются на YouTube, обновление не начнётся."
         } else {
             "Rewind запущен без установки, поэтому обновление устанавливается вручную: откроется страница релизов на GitHub."
         };
@@ -1594,5 +1690,37 @@ impl Overlay {
             cx,
         )
         .on_click(cx.listener(|overlay, _, window, cx| overlay.push(Page::YouTube, window, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_upload_lost_after_done_asks_before_a_retry() {
+        use youtube::Failure;
+        let text = String::new;
+        for failure in [
+            Failure::Protocol(text()),
+            Failure::Timeout(text()),
+            Failure::BrowserLaunch(text()),
+            Failure::Io(text()),
+            Failure::Interrupted,
+            Failure::Network(text()),
+        ] {
+            assert!(!may_be_published(&failure.note()), "{failure:?}");
+            assert!(may_be_published(&failure.after_done().note()));
+        }
+        for failure in [
+            Failure::Rejected(text()),
+            Failure::PageChanged(text()),
+            Failure::Forbidden(text()),
+            Failure::SignedOut,
+            Failure::Cancelled,
+        ] {
+            assert!(!may_be_published(&failure.note()), "{failure:?}");
+            assert!(!may_be_published(&failure.after_done().note()));
+        }
     }
 }

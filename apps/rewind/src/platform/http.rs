@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::c_void;
 
 use windows::Win32::Networking::WinHttp::{
@@ -17,8 +18,13 @@ pub const BROWSER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Apple
 
 pub struct Response {
     pub status: u32,
-    pub body: String,
     pub bytes: Vec<u8>,
+}
+
+impl Response {
+    pub fn text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.bytes)
+    }
 }
 
 struct Handle(*mut c_void);
@@ -193,10 +199,6 @@ impl Session {
                 break;
             }
         }
-        Ok(Response {
-            status,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-            bytes,
-        })
+        Ok(Response { status, bytes })
     }
 }

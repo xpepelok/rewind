@@ -113,7 +113,7 @@ pub fn overlay<T: Annotate>(
 ) -> AnyElement {
     let entity = cx.entity().downgrade();
     let frame = board.frame().unwrap_or((16, 9));
-    let marks = board.loose();
+    let marks = board.loose(|mark| !matches!(mark, Mark::Text { .. }));
     let crop = board.crop;
     let selected = board
         .selected
@@ -237,7 +237,7 @@ pub fn texts(board: &Board) -> Vec<AnyElement> {
     let height = f32::from(picture.size.height);
     let origin = (f32::from(stage.origin.x), f32::from(stage.origin.y));
     board
-        .loose()
+        .loose(|mark| matches!(mark, Mark::Text { .. } | Mark::Counter { .. }))
         .iter()
         .filter_map(|mark| match mark {
             Mark::Text {

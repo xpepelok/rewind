@@ -12,6 +12,7 @@ pub mod publish;
 pub mod queue;
 pub mod selectors;
 pub mod session;
+mod store;
 pub mod studio;
 pub mod window;
 

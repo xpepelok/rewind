@@ -238,12 +238,24 @@ impl Overlay {
     fn published_video(&mut self, video_id: &str, cx: &mut Context<Self>) -> Option<Div> {
         let rewind = self.state.read(cx);
         let entry = rewind.published(video_id)?;
-        let preview = rewind.youtube.thumbnail(video_id);
         let account = rewind.youtube.accounts.get(&entry.account_id).map_or_else(
             || entry.account_id.clone(),
             |account| account.display_name(),
         );
-        let local = rewind.youtube.local_video(&entry);
+        let (preview, local) = self
+            .video_files
+            .get(
+                video_id.to_owned(),
+                Some(PROBE_REFRESH),
+                Instant::now(),
+                |id| {
+                    (
+                        rewind.youtube.thumbnail(id),
+                        rewind.youtube.local_video(&entry),
+                    )
+                },
+            )
+            .clone();
         let details = rewind.youtube.details.get(video_id).cloned();
         let busy = rewind.youtube.managing.get(video_id).copied();
         if let Some(details) = &details

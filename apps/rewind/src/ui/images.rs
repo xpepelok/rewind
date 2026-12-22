@@ -30,7 +30,10 @@ impl Entry {
     }
 
     fn ready(&self) -> bool {
-        matches!(self.slot, Slot::Ready(_))
+        match &self.slot {
+            Slot::Ready(_) => true,
+            Slot::Loading(task) => task.peek().is_some(),
+        }
     }
 }
 
@@ -148,6 +151,38 @@ mod tests {
         images.update(cx, |images, _| {
             assert_eq!(images.len(), 2);
             assert!(!images.entries.contains_key(&1));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_finished_load_nobody_asked_for_again_still_makes_room(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let images = cx.update(|cx| Images::new(1, cx));
+        let done = Task::ready(Err(ImageCacheError::Asset("gone".into()))).shared();
+        done.clone().await.ok();
+        let waiting = cx
+            .background_executor
+            .spawn(futures::future::pending::<Loaded>())
+            .shared();
+        images.update(cx, |images, _| {
+            for (key, task, used) in [(0, waiting, 1), (1, done, 2)] {
+                images.entries.insert(
+                    key,
+                    Entry {
+                        slot: Slot::Loading(task),
+                        used,
+                    },
+                );
+            }
+        });
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            images.update(cx, |images, cx| images.trim(0, window, cx));
+        });
+        images.update(cx, |images, _| {
+            assert_eq!(images.len(), 1);
+            assert!(images.entries.contains_key(&0));
         });
     }
 }

@@ -183,7 +183,7 @@ impl Rewind {
     }
 
     fn greet_game(&mut self) {
-        if !self.lens.present {
+        if !self.lens.present || self.lens.features.is_none() {
             self.styled = None;
             return;
         }

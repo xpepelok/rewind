@@ -213,8 +213,8 @@ mod native {
         DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateRectRgn, GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, SIMPLEREGION, SetWindowRgn,
+        CreateRectRgn, DeleteObject, GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFO, MonitorFromPoint, SIMPLEREGION, SetWindowRgn,
     };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
@@ -408,8 +408,8 @@ mod native {
     fn clip(frame: isize, region: Rect) {
         unsafe {
             let shape = CreateRectRgn(region.x, region.y, region.right(), region.bottom());
-            if !shape.is_null() {
-                SetWindowRgn(frame as HWND, shape, 1);
+            if !shape.is_null() && SetWindowRgn(frame as HWND, shape, 1) == 0 {
+                DeleteObject(shape);
             }
         }
     }

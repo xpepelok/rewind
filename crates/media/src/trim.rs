@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -26,6 +27,7 @@ struct Stream {
     output: u32,
     video: bool,
     done: bool,
+    held: Vec<(i64, IMFSample)>,
 }
 
 pub(crate) fn writer_attributes() -> Result<IMFAttributes> {
@@ -39,10 +41,16 @@ pub(crate) fn writer_attributes() -> Result<IMFAttributes> {
     Ok(attributes)
 }
 
+fn decode_time(sample: &IMFSample) -> Option<i64> {
+    unsafe { sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) }
+        .ok()
+        .map(|decode| decode as i64)
+}
+
 pub(crate) fn shift(sample: &IMFSample, time: i64, by: i64) -> Result<()> {
     unsafe { sample.SetSampleTime(time + by) }?;
-    if let Ok(decode) = unsafe { sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) } {
-        let moved = (decode as i64).saturating_add(by);
+    if let Some(decode) = decode_time(sample) {
+        let moved = decode.saturating_add(by);
         unsafe { sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, moved as u64) }?;
     }
     Ok(())
@@ -56,10 +64,26 @@ const AREA: &str = "media";
 
 pub fn trim(source: &Path, span: Span, destination: &Path) -> Result<()> {
     trace!(AREA, "trimming {source:?} to {span:?} into {destination:?}");
-    cut(source, span, destination).traced(AREA, "trim the clip")
+    discard_on_failure(destination, |started| {
+        cut(source, span, destination, started)
+    })
+    .traced(AREA, "trim the clip")
 }
 
-fn cut(source: &Path, span: Span, destination: &Path) -> Result<()> {
+pub(crate) fn discard_on_failure(
+    destination: &Path,
+    write: impl FnOnce(&Cell<bool>) -> Result<()>,
+) -> Result<()> {
+    let existed = destination.exists();
+    let started = Cell::new(false);
+    let result = write(&started);
+    if result.is_err() && (started.get() || !existed) {
+        std::fs::remove_file(destination).ok();
+    }
+    result
+}
+
+fn cut(source: &Path, span: Span, destination: &Path, started: &Cell<bool>) -> Result<()> {
     if span.length().is_zero() {
         return Err(MediaError::EmptyRange);
     }
@@ -72,6 +96,7 @@ fn cut(source: &Path, span: Span, destination: &Path) -> Result<()> {
             &writer_attributes()?,
         )
     }?;
+    started.set(true);
     let mut streams = Vec::with_capacity(4);
     for (_, native) in tracks(&reader) {
         let output = unsafe { writer.AddStream(&native) }?;
@@ -80,6 +105,7 @@ fn cut(source: &Path, span: Span, destination: &Path) -> Result<()> {
             output,
             video: is_video(&native),
             done: false,
+            held: Vec::new(),
         });
     }
     streams.reverse();
@@ -116,21 +142,29 @@ fn cut(source: &Path, span: Span, destination: &Path) -> Result<()> {
         let Some(sample) = sample else {
             continue;
         };
+        let decode = decode_time(&sample).unwrap_or(time);
         if time >= end {
-            stream.done = true;
+            if !stream.video || decode >= end {
+                stream.done = true;
+            } else if origin.is_some() {
+                stream.held.push((time, sample));
+            }
             continue;
         }
         let keyframe = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
         let base = match origin {
             Some(base) => base,
-            None if stream.video && keyframe => *origin.insert(time),
+            None if stream.video && keyframe => *origin.insert(time.min(decode)),
             None => continue,
         };
         if time < base {
             continue;
         }
-        shift(&sample, time, -base)?;
-        unsafe { writer.WriteSample(stream.output, &sample) }?;
+        stream.held.push((time, sample));
+        for (time, sample) in stream.held.drain(..) {
+            shift(&sample, time, -base)?;
+            unsafe { writer.WriteSample(stream.output, &sample) }?;
+        }
     }
     unsafe { writer.Finalize() }?;
     Ok(())

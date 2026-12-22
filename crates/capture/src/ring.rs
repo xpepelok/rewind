@@ -4,15 +4,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use rewind_trace::{Traced, trace};
 
 use crate::error::{CaptureError, Result};
-use crate::format::{HNS_PER_SECOND, Packet, Track};
+use crate::format::{HNS_PER_SECOND, Packet, Track, VideoFormat};
 
 const AUDIO_SLACK_HNS: i64 = HNS_PER_SECOND;
 const SPOOL_RETRY_HNS: i64 = 5 * HNS_PER_SECOND;
+const RUN_BYTES: u64 = 1024 * 1024;
+const MEMORY_ONLY: u64 = u64::MAX;
+const LONGEST_FRAME: i64 = (u32::MAX >> 1) as i64;
 const SPOOL_PREFIX: &str = "Rewind.replay";
 const AREA: &str = "ring";
 
@@ -66,13 +70,19 @@ fn read_exact_at(file: &dyn Storage, mut buffer: &mut [u8], mut offset: u64) -> 
     Ok(())
 }
 
-fn write_all_at(file: &dyn Storage, mut buffer: &[u8], mut offset: u64) -> io::Result<()> {
-    while !buffer.is_empty() {
-        match file.write_at(buffer, offset)? {
+fn write_all_at(
+    file: &dyn Storage,
+    buffer: &[u8],
+    offset: u64,
+    written: &mut usize,
+) -> io::Result<()> {
+    let mut done = 0;
+    while done < buffer.len() {
+        match file.write_at(&buffer[done..], offset + done as u64)? {
             0 => return Err(io::ErrorKind::WriteZero.into()),
-            written => {
-                buffer = &buffer[written..];
-                offset += written as u64;
+            count => {
+                done += count;
+                *written += count;
             }
         }
     }
@@ -118,29 +128,8 @@ impl Spool {
         }
     }
 
-    fn write(&self, data: &[u8]) -> io::Result<u64> {
-        let at = self.head.load(Ordering::Acquire);
-        let end = at + data.len() as u64;
-        self.head.store(end, Ordering::Release);
-        let offset = at % self.capacity;
-        let first = ((self.capacity - offset) as usize).min(data.len());
-        let written = write_all_at(&*self.file, &data[..first], offset).and_then(|()| {
-            if first < data.len() {
-                write_all_at(&*self.file, &data[first..], 0)
-            } else {
-                Ok(())
-            }
-        });
-        match written {
-            Ok(()) => Ok(at),
-            Err(error) => {
-                if end <= self.capacity {
-                    self.head.store(at, Ordering::Release);
-                    self.file.truncate(at).ok();
-                }
-                Err(error)
-            }
-        }
+    fn reserve(&self, len: usize) -> u64 {
+        self.head.fetch_add(len as u64, Ordering::AcqRel)
     }
 
     fn reader(&self) -> SpoolReader {
@@ -149,6 +138,81 @@ impl Spool {
             capacity: self.capacity,
             head: self.head.clone(),
         }
+    }
+}
+
+pub struct Batch {
+    file: Arc<dyn Storage>,
+    capacity: u64,
+    packets: Vec<(u64, Arc<Packet>)>,
+}
+
+pub struct Written {
+    end: u64,
+    failed: Option<(u64, Arc<Packet>)>,
+}
+
+pub struct Leftover {
+    file: Arc<dyn Storage>,
+    len: u64,
+}
+
+impl Leftover {
+    pub fn cut(self) {
+        self.file.truncate(self.len).ok();
+    }
+}
+
+impl Batch {
+    pub fn write(&self, run: &mut Vec<u8>) -> Written {
+        let mut end = 0;
+        let mut rest = self.packets.as_slice();
+        while let Some((at, first)) = rest.first() {
+            let mut count = 1;
+            let mut length = first.data.len();
+            while let Some((next, packet)) = rest.get(count)
+                && *next == at + length as u64
+                && (length + packet.data.len()) as u64 <= self.capacity.min(RUN_BYTES)
+            {
+                length += packet.data.len();
+                count += 1;
+            }
+            let (together, later) = rest.split_at(count);
+            let data = if count == 1 {
+                &first.data[..]
+            } else {
+                run.clear();
+                for (_, packet) in together {
+                    run.extend_from_slice(&packet.data);
+                }
+                run.as_slice()
+            };
+            let mut written = 0;
+            let outcome = self
+                .write_run(*at, data, &mut written)
+                .traced(AREA, "write a packet to the replay spool file");
+            if outcome.is_err() {
+                let reached = at + written as u64;
+                let failed = together
+                    .iter()
+                    .find(|(at, packet)| at + packet.data.len() as u64 > reached)
+                    .cloned();
+                return Written {
+                    end: failed.as_ref().map_or(reached, |(at, _)| *at),
+                    failed,
+                };
+            }
+            end = at + length as u64;
+            rest = later;
+        }
+        Written { end, failed: None }
+    }
+
+    fn write_run(&self, at: u64, data: &[u8], written: &mut usize) -> io::Result<()> {
+        let offset = at % self.capacity;
+        let first = ((self.capacity - offset) as usize).min(data.len());
+        write_all_at(&*self.file, &data[..first], offset, written)?;
+        write_all_at(&*self.file, &data[first..], 0, written)
     }
 }
 
@@ -176,45 +240,57 @@ impl SpoolReader {
 }
 
 #[derive(Clone)]
-enum Payload {
-    Memory(Arc<[u8]>),
-    Disk { at: u64, len: usize },
-}
-
-impl Payload {
-    fn len(&self) -> usize {
-        match self {
-            Self::Memory(data) => data.len(),
-            Self::Disk { len, .. } => *len,
-        }
-    }
-
-    fn resident(&self) -> usize {
-        match self {
-            Self::Memory(data) => data.len(),
-            Self::Disk { .. } => 0,
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct Frame {
     pub pts: i64,
-    pub duration: i64,
-    pub keyframe: bool,
-    payload: Payload,
+    at: u64,
+    held: Option<Arc<Packet>>,
+    len: u32,
+    timing: u32,
 }
 
 pub struct Clip {
     pub start: i64,
     pub video: Vec<Frame>,
     pub audio: Vec<Vec<Frame>>,
+    pub end: i64,
+    pub format: Option<VideoFormat>,
     reader: Option<SpoolReader>,
 }
 
 impl Frame {
+    fn new(packet: Arc<Packet>, at: Option<u64>) -> Self {
+        let duration = packet.duration.clamp(0, LONGEST_FRAME) as u32;
+        Self {
+            pts: packet.pts,
+            at: at.unwrap_or(MEMORY_ONLY),
+            len: u32::try_from(packet.data.len()).unwrap_or(u32::MAX),
+            timing: duration << 1 | u32::from(packet.keyframe),
+            held: Some(packet),
+        }
+    }
+
     pub fn size(&self) -> usize {
-        self.payload.len()
+        self.len as usize
+    }
+
+    pub fn duration(&self) -> i64 {
+        i64::from(self.timing >> 1)
+    }
+
+    pub fn keyframe(&self) -> bool {
+        self.timing & 1 == 1
+    }
+
+    fn end(&self) -> i64 {
+        self.pts + self.duration()
+    }
+
+    fn resident(&self) -> usize {
+        if self.at == MEMORY_ONLY {
+            self.size()
+        } else {
+            0
+        }
     }
 }
 
@@ -223,22 +299,22 @@ impl Clip {
         if into.len() != frame.size() {
             return Err(CaptureError::Empty);
         }
-        match (&frame.payload, &self.reader) {
-            (Payload::Memory(data), _) => {
-                into.copy_from_slice(data);
+        match (&frame.held, &self.reader) {
+            (Some(packet), _) => {
+                into.copy_from_slice(&packet.data);
                 Ok(())
             }
-            (Payload::Disk { at, .. }, Some(reader)) => reader.read(*at, into),
-            (Payload::Disk { .. }, None) => Err(CaptureError::Empty),
+            (None, Some(reader)) => reader.read(frame.at, into),
+            (None, None) => Err(CaptureError::Empty),
         }
     }
 }
 
 fn oldest_on_disk(frames: &VecDeque<Frame>) -> Option<u64> {
-    frames.iter().find_map(|frame| match frame.payload {
-        Payload::Disk { at, .. } => Some(at),
-        Payload::Memory(_) => None,
-    })
+    frames
+        .iter()
+        .map(|frame| frame.at)
+        .find(|at| *at != MEMORY_ONLY)
 }
 
 type MemoryBudget = Box<dyn Fn() -> u64 + Send>;
@@ -253,6 +329,8 @@ pub struct Ring {
     spool: Option<Spool>,
     retry_at: Option<i64>,
     budget: MemoryBudget,
+    unwritten: Vec<(u64, Arc<Packet>)>,
+    format: Option<VideoFormat>,
     video: VecDeque<Frame>,
     audio: Vec<VecDeque<Frame>>,
 }
@@ -290,6 +368,8 @@ impl Ring {
             spool,
             retry_at: None,
             budget: Box::new(|| u64::MAX),
+            unwritten: Vec::new(),
+            format: None,
             video: VecDeque::with_capacity(4096),
             audio: (0..audio_tracks)
                 .map(|_| VecDeque::with_capacity(4096))
@@ -302,7 +382,22 @@ impl Ring {
         self
     }
 
-    pub fn push(&mut self, packet: Packet) {
+    pub fn adopt(&mut self, format: VideoFormat) {
+        if self
+            .format
+            .as_ref()
+            .is_some_and(|known| (known.width, known.height) != (format.width, format.height))
+        {
+            self.clear();
+        }
+        self.format = Some(format);
+    }
+
+    pub fn format(&self) -> Option<&VideoFormat> {
+        self.format.as_ref()
+    }
+
+    pub fn admit(&mut self, packet: Packet, may_open: bool) {
         if let Track::Audio(index) = packet.track
             && index >= self.audio.len()
         {
@@ -311,29 +406,73 @@ impl Ring {
         if packet.track == Track::Video && self.video.is_empty() && !packet.keyframe {
             return;
         }
-        let frame = self.store(&packet);
-        self.bytes += frame.payload.len();
-        self.resident += frame.payload.resident();
-        match packet.track {
+        let packet = Arc::new(packet);
+        let at = self.reserve(&packet, may_open);
+        if let Some(at) = at {
+            self.unwritten.push((at, packet.clone()));
+        }
+        let track = packet.track;
+        let frame = Frame::new(packet, at);
+        self.bytes += frame.size();
+        self.resident += frame.resident();
+        match track {
             Track::Video => self.video.push_back(frame),
             Track::Audio(index) => self.audio[index].push_back(frame),
         }
         self.evict();
     }
 
-    fn store(&mut self, packet: &Packet) -> Frame {
-        let payload = self
-            .spill(packet)
-            .unwrap_or_else(|| Payload::Memory(packet.data.clone()));
-        Frame {
-            pts: packet.pts,
-            duration: packet.duration,
-            keyframe: packet.keyframe,
-            payload,
+    pub fn batch(&mut self) -> Option<Batch> {
+        if self.unwritten.is_empty() {
+            return None;
         }
+        let spool = self.spool.as_ref()?;
+        Some(Batch {
+            file: spool.file.clone(),
+            capacity: spool.capacity,
+            packets: std::mem::take(&mut self.unwritten),
+        })
     }
 
-    fn spill(&mut self, packet: &Packet) -> Option<Payload> {
+    pub fn settle(&mut self, written: Written) -> Option<Leftover> {
+        let failed = written.failed.is_some();
+        let mut kept = 0;
+        for frames in std::iter::once(&mut self.video).chain(&mut self.audio) {
+            for frame in frames.iter_mut().rev() {
+                if frame.at == MEMORY_ONLY {
+                    continue;
+                }
+                if frame.held.is_none() {
+                    break;
+                }
+                if frame.at < written.end {
+                    frame.held = None;
+                } else if failed {
+                    frame.at = MEMORY_ONLY;
+                    kept += frame.size();
+                }
+            }
+        }
+        let Some((at, packet)) = written.failed else {
+            self.retry_at = None;
+            return None;
+        };
+        self.unwritten.clear();
+        self.resident += kept;
+        self.degrade(packet.pts);
+        self.evict();
+        let spool = self.spool.as_ref()?;
+        if at + packet.data.len() as u64 > spool.capacity {
+            return None;
+        }
+        spool.head.store(at, Ordering::Release);
+        Some(Leftover {
+            file: spool.file.clone(),
+            len: at,
+        })
+    }
+
+    fn reserve(&mut self, packet: &Packet, may_open: bool) -> Option<u64> {
         if let Some(retry_at) = self.retry_at
             && packet.pts < retry_at
             && packet.pts >= retry_at.saturating_sub(SPOOL_RETRY_HNS)
@@ -341,6 +480,9 @@ impl Ring {
             return None;
         }
         if self.spool.is_none() {
+            if !may_open {
+                return None;
+            }
             let directory = self.directory.as_deref()?;
             match open_spool(directory).traced(AREA, "reopen the replay spool file") {
                 Ok(file) => {
@@ -362,21 +504,7 @@ impl Ring {
                 (spool.head.load(Ordering::Acquire) + len as u64).saturating_sub(spool.capacity)
             })?;
         self.make_room(floor);
-        let written = self
-            .spool
-            .as_ref()?
-            .write(&packet.data)
-            .traced(AREA, "write a packet to the replay spool file");
-        match written {
-            Ok(at) => {
-                self.retry_at = None;
-                Some(Payload::Disk { at, len })
-            }
-            Err(_) => {
-                self.degrade(packet.pts);
-                None
-            }
-        }
+        self.spool.as_ref().map(|spool| spool.reserve(len))
     }
 
     fn degrade(&mut self, pts: i64) {
@@ -395,7 +523,7 @@ impl Ring {
                 .video
                 .iter()
                 .skip(1)
-                .position(|frame| frame.keyframe)
+                .position(|frame| frame.keyframe())
                 .map_or(self.video.len(), |offset| offset + 1);
             self.drop_front(next_key);
         }
@@ -409,25 +537,31 @@ impl Ring {
     }
 
     fn release(&mut self, frame: &Frame) {
-        self.bytes -= frame.payload.len();
-        self.resident -= frame.payload.resident();
+        self.bytes -= frame.size();
+        self.resident -= frame.resident();
     }
 
     fn drop_front(&mut self, count: usize) {
-        let (bytes, resident) =
-            self.video
-                .drain(..count)
-                .fold((0, 0), |(bytes, resident), frame| {
-                    (
-                        bytes + frame.payload.len(),
-                        resident + frame.payload.resident(),
-                    )
-                });
+        let (bytes, resident) = self
+            .video
+            .drain(..count)
+            .fold((0, 0), |(bytes, resident), frame| {
+                (bytes + frame.size(), resident + frame.resident())
+            });
         self.bytes -= bytes;
         self.resident -= resident;
     }
 
     pub fn clear(&mut self) {
+        self.unwritten.clear();
+        if self.resident > 0 {
+            let video = std::mem::take(&mut self.video);
+            let audio: Vec<_> = self.audio.iter_mut().map(std::mem::take).collect();
+            thread::Builder::new()
+                .name("rewind-release".to_owned())
+                .spawn(move || drop((video, audio)))
+                .ok();
+        }
         self.video.clear();
         self.audio.iter_mut().for_each(VecDeque::clear);
         self.bytes = 0;
@@ -458,13 +592,15 @@ impl Ring {
         let index = self
             .video
             .iter()
-            .rposition(|frame| frame.keyframe && frame.pts <= time)
-            .or_else(|| self.video.iter().position(|frame| frame.keyframe))?;
+            .rposition(|frame| frame.keyframe() && frame.pts <= time)
+            .or_else(|| self.video.iter().position(|frame| frame.keyframe()))?;
         let frame = self.video[index].clone();
         Some(Clip {
             start: frame.pts,
+            end: frame.end(),
             video: vec![frame],
             audio: Vec::new(),
+            format: self.format.clone(),
             reader: self.spool.as_ref().map(Spool::reader),
         })
     }
@@ -473,8 +609,8 @@ impl Ring {
         let start_index = self
             .video
             .iter()
-            .rposition(|frame| frame.keyframe && frame.pts <= from)
-            .or_else(|| self.video.iter().position(|frame| frame.keyframe))?;
+            .rposition(|frame| frame.keyframe() && frame.pts <= from)
+            .or_else(|| self.video.iter().position(|frame| frame.keyframe()))?;
         let end_index = self.video.iter().rposition(|frame| frame.pts <= to)?;
         if end_index < start_index {
             return None;
@@ -485,21 +621,18 @@ impl Ring {
         let heard = self
             .audio
             .iter()
-            .filter_map(|track| track.back().map(|frame| frame.pts + frame.duration))
+            .filter_map(|track| track.back().map(|frame| frame.end()))
             .max()
             .unwrap_or(i64::MIN);
         let end = if live {
-            (last.pts + last.duration).max(heard.min(to))
+            last.end().max(heard.min(to))
         } else {
-            last.pts + last.duration
+            last.end()
         };
-        let mut video: Vec<Frame> = self.video.range(start_index..=end_index).cloned().collect();
-        if let Some(tail) = video.last_mut() {
-            tail.duration = end - tail.pts;
-        }
         Some(Clip {
             start,
-            video,
+            end,
+            video: self.video.range(start_index..=end_index).cloned().collect(),
             audio: self
                 .audio
                 .iter()
@@ -509,6 +642,7 @@ impl Ring {
                     track.range(first..last.max(first)).cloned().collect()
                 })
                 .collect(),
+            format: self.format.clone(),
             reader: self.spool.as_ref().map(Spool::reader),
         })
     }
@@ -519,7 +653,7 @@ impl Ring {
                 .video
                 .iter()
                 .skip(1)
-                .position(|frame| frame.keyframe)
+                .position(|frame| frame.keyframe())
                 .map(|offset| offset + 1)
             {
                 let covered = newest - self.video[next_key].pts >= self.window;
@@ -544,7 +678,7 @@ impl Ring {
         for index in 0..self.audio.len() {
             while self.audio[index]
                 .front()
-                .is_some_and(|frame| frame.pts + frame.duration < floor)
+                .is_some_and(|frame| frame.end() < floor)
             {
                 if let Some(frame) = self.audio[index].pop_front() {
                     self.release(&frame);
@@ -555,8 +689,26 @@ impl Ring {
 }
 
 #[cfg(test)]
+impl Ring {
+    pub fn push(&mut self, packet: Packet) {
+        self.admit(packet, true);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if let Some(batch) = self.batch() {
+            let written = batch.write(&mut Vec::new());
+            if let Some(leftover) = self.settle(written) {
+                leftover.cut();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::VideoCodec;
 
     const FRAME: i64 = HNS_PER_SECOND / 10;
 
@@ -607,7 +759,7 @@ mod tests {
         let mut ring = Ring::new(Duration::from_secs(5), usize::MAX, 1, None);
         fill(&mut ring, 10);
         let clip = ring.snapshot(Duration::from_secs(2)).unwrap();
-        assert!(clip.video[0].keyframe);
+        assert!(clip.video[0].keyframe());
         let newest = clip.video.last().unwrap().pts;
         assert!(newest - clip.start >= 2 * HNS_PER_SECOND);
         assert!(clip.audio[0].iter().all(|frame| frame.pts >= clip.start));
@@ -617,7 +769,7 @@ mod tests {
     fn byte_cap_drops_whole_gops() {
         let mut ring = Ring::new(Duration::from_secs(60), 2_500, 1, None);
         fill(&mut ring, 10);
-        assert!(ring.video.front().unwrap().keyframe);
+        assert!(ring.video.front().unwrap().keyframe());
         assert!(ring.bytes <= 2_500 + 10 * 110);
     }
 
@@ -631,13 +783,259 @@ mod tests {
     }
 
     #[test]
+    fn cleared_frames_are_released_and_the_buffer_fills_again() {
+        let mut ring = Ring::new(Duration::from_secs(5), usize::MAX, 1, None);
+        let first = video(0, true);
+        ring.push(first.clone());
+        ring.push(audio(0));
+        assert_eq!(Arc::strong_count(&first.data), 2);
+        ring.clear();
+        assert_eq!((ring.bytes, ring.resident), (0, 0));
+        assert!(ring.span().is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&first.data) > 1 {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        fill(&mut ring, 2);
+        let clip = ring.snapshot(Duration::from_secs(5)).unwrap();
+        assert_eq!(clip.video.len(), 20);
+        assert_eq!(clip.audio[0].len(), 20);
+        assert_eq!(ring.resident, resident(&ring));
+    }
+
+    fn format(width: u32, height: u32) -> VideoFormat {
+        VideoFormat {
+            codec: VideoCodec::H264,
+            width,
+            height,
+            fps: 10,
+            bitrate: 8_000,
+            sequence_header: vec![1],
+        }
+    }
+
+    #[test]
+    fn a_new_frame_size_starts_the_buffer_over_and_the_same_size_keeps_it() {
+        let mut ring = Ring::new(Duration::from_secs(60), usize::MAX, 1, None);
+        ring.adopt(format(1920, 1080));
+        fill(&mut ring, 2);
+        let before = ring.snapshot(Duration::from_secs(60)).unwrap();
+        ring.adopt(format(1920, 1080));
+        assert_eq!(ring.video.len(), 20);
+        ring.adopt(format(1280, 720));
+        assert!(ring.span().is_none());
+        ring.push(video(30 * FRAME, false));
+        assert!(ring.span().is_none());
+        ring.push(video(31 * FRAME, true));
+        let after = ring.snapshot(Duration::from_secs(60)).unwrap();
+        assert_eq!(before.format, Some(format(1920, 1080)));
+        assert_eq!(after.format, Some(format(1280, 720)));
+        assert_eq!(after.video.len(), 1);
+    }
+
+    #[test]
+    fn a_frame_stays_small() {
+        assert!(size_of::<Frame>() <= 32);
+    }
+
+    #[test]
+    fn a_clip_taken_during_a_write_has_every_packet_and_stays_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ring = Ring::new(Duration::from_secs(60), 1_000, 1, Some(directory.path()));
+        for frame in 0..10 {
+            ring.push(video(frame * FRAME, true));
+        }
+        let old = ring.snapshot(Duration::from_secs(60)).unwrap();
+        assert_eq!(old.video.len(), 10);
+        for frame in 10..13 {
+            ring.admit(video(frame * FRAME, true), true);
+        }
+        let batch = ring.batch().unwrap();
+        ring.admit(video(13 * FRAME, true), false);
+        let during = ring.snapshot(Duration::from_secs(60)).unwrap();
+        assert_eq!(during.video.len(), 10);
+        assert_eq!(during.video[9].pts, 13 * FRAME);
+        assert!(read(&old, &old.video[3]).is_err());
+        assert!(read(&old, &old.video[4]).is_ok());
+        assert!(intact(&during));
+        let written = batch.write(&mut Vec::new());
+        assert!(intact(&during));
+        assert!(ring.settle(written).is_none());
+        assert!(ring.video.range(..9).all(on_disk));
+        assert!(!on_disk(&ring.video[9]));
+        assert!(intact(&ring.snapshot(Duration::from_secs(60)).unwrap()));
+        ring.flush();
+        assert!(ring.video.iter().all(on_disk));
+        assert!(intact(&ring.snapshot(Duration::from_secs(60)).unwrap()));
+        assert_eq!(ring.resident, 0);
+    }
+
+    #[test]
+    fn packets_cleared_before_or_during_their_write_do_not_come_back() {
+        let directory = tempfile::tempdir().unwrap();
+        for in_flight in [false, true] {
+            let mut ring = Ring::new(Duration::from_secs(60), 100_000, 1, Some(directory.path()));
+            fill(&mut ring, 1);
+            ring.admit(video(10 * FRAME, true), true);
+            let batch = if in_flight { ring.batch() } else { None };
+            ring.clear();
+            assert!(ring.batch().is_none());
+            ring.admit(video(11 * FRAME, true), true);
+            if let Some(batch) = batch {
+                assert!(ring.settle(batch.write(&mut Vec::new())).is_none());
+                assert!(!on_disk(&ring.video[0]));
+            }
+            ring.flush();
+            let clip = ring.snapshot(Duration::from_secs(60)).unwrap();
+            assert_eq!(clip.video.len(), 1);
+            assert_eq!(clip.start, 11 * FRAME);
+            assert!(on_disk(&ring.video[0]));
+            assert!(intact(&clip));
+            assert_eq!((ring.bytes, ring.resident), (100, 0));
+        }
+    }
+
+    #[test]
+    fn a_write_failing_inside_a_batch_keeps_the_rest_in_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut ring, faulty) = faulty_ring(directory.path(), 1_000_000, 555, u64::MAX);
+        for frame in 0..10 {
+            ring.admit(video(frame * FRAME, frame == 0), true);
+        }
+        let batch = ring.batch().unwrap();
+        ring.admit(video(10 * FRAME, false), true);
+        let during = ring.snapshot(Duration::from_secs(60)).unwrap();
+        let leftover = ring.settle(batch.write(&mut Vec::new())).unwrap();
+        leftover.cut();
+        assert_eq!(faulty.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(faulty.len(), 500);
+        assert_eq!(
+            ring.spool.as_ref().unwrap().head.load(Ordering::Acquire),
+            500
+        );
+        assert_eq!(ring.retry_at, Some(5 * FRAME + SPOOL_RETRY_HNS));
+        assert!(ring.video.range(..5).all(on_disk));
+        assert!(!ring.video.range(5..).any(on_disk));
+        assert_eq!(ring.resident, 600);
+        assert_eq!(ring.resident, resident(&ring));
+        assert!(ring.batch().is_none());
+        assert!(intact(&during));
+        assert!(intact(&ring.snapshot(Duration::from_secs(60)).unwrap()));
+        faulty.quota.store(u64::MAX, Ordering::Relaxed);
+        feed(&mut ring, 11..100);
+        assert!(ring.retry_at.is_none());
+        assert!(ring.video.back().is_some_and(on_disk));
+        let clip = ring.snapshot(Duration::from_secs(60)).unwrap();
+        assert_eq!(clip.video.len(), 100);
+        assert!(intact(&clip));
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % sides
+        }
+    }
+
+    type Shape = (i64, i64, Vec<(i64, i64, bool, Vec<u8>)>);
+
+    fn contents(clip: &Clip) -> Shape {
+        let frames = clip
+            .video
+            .iter()
+            .chain(clip.audio.iter().flatten())
+            .map(|frame| {
+                let data = read(clip, frame).unwrap();
+                (frame.pts, frame.duration(), frame.keyframe(), data)
+            })
+            .collect();
+        (clip.start, clip.end, frames)
+    }
+
+    #[test]
+    fn batches_of_any_size_give_the_same_clips_as_single_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        for seed in 1..=60u64 {
+            let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+            let capacity = [3_000, 20_000, 3_000_000][seed as usize % 3];
+            let largest = [300, 5_000, 1_400_000][seed as usize % 3];
+            let spool = (seed % 5 != 0).then_some(directory.path());
+            let window = Duration::from_secs(1 + dice.roll(8));
+            let mut single = Ring::new(window, capacity, 2, spool);
+            let mut batched = Ring::new(window, capacity, 2, spool);
+            let (mut run, mut in_flight, mut clips) = (Vec::new(), None::<Batch>, 0);
+            for step in 0..400i64 {
+                let sound = dice.roll(3) == 0;
+                let length = if sound { 40 } else { largest };
+                let packet = Packet {
+                    track: if sound {
+                        Track::Audio(dice.roll(3) as usize)
+                    } else {
+                        Track::Video
+                    },
+                    pts: step * FRAME / 4,
+                    duration: FRAME / 4,
+                    keyframe: sound || dice.roll(12) == 0,
+                    data: Arc::from(vec![step as u8; dice.roll(length) as usize]),
+                };
+                single.push(packet.clone());
+                batched.admit(packet, true);
+                match dice.roll(40) {
+                    0 => {
+                        single.clear();
+                        batched.clear();
+                    }
+                    1 => {
+                        let format = format(640 + 2 * dice.roll(2) as u32, 480);
+                        single.adopt(format.clone());
+                        batched.adopt(format);
+                    }
+                    2..=7 => {
+                        let written = in_flight.take().map(|batch| batch.write(&mut run));
+                        if let Some(written) = written {
+                            assert!(batched.settle(written).is_none());
+                        }
+                        in_flight = batched.batch();
+                    }
+                    8..=11 => {
+                        let now = step * FRAME / 4;
+                        let from = now - dice.roll(6) as i64 * HNS_PER_SECOND;
+                        let to = from + dice.roll(6) as i64 * HNS_PER_SECOND;
+                        let ours = batched.snapshot_range(from, to);
+                        let theirs = single.snapshot_range(from, to);
+                        assert_eq!(ours.as_ref().map(contents), theirs.as_ref().map(contents));
+                        clips += usize::from(ours.is_some());
+                    }
+                    _ => {}
+                }
+                assert_eq!(batched.span(), single.span(), "seed {seed}, step {step}");
+                assert_eq!(batched.bytes, single.bytes);
+                assert_eq!(batched.resident, single.resident);
+            }
+            if let Some(batch) = in_flight {
+                assert!(batched.settle(batch.write(&mut run)).is_none());
+            }
+            batched.flush();
+            let whole = Duration::from_secs(1_000);
+            let ours = batched.snapshot(whole).as_ref().map(contents);
+            assert_eq!(ours, single.snapshot(whole).as_ref().map(contents));
+            assert!(clips > 0, "seed {seed}");
+        }
+    }
+
+    #[test]
     fn spooled_frames_round_trip_across_wraps() {
         let directory = tempfile::tempdir().unwrap();
         let mut ring = Ring::new(Duration::from_secs(3), 4_000, 1, Some(directory.path()));
         assert!(ring.spool.is_some());
         fill(&mut ring, 10);
         let clip = ring.snapshot(Duration::from_secs(2)).unwrap();
-        assert!(clip.video[0].keyframe);
+        assert!(clip.video[0].keyframe());
         for frame in &clip.video {
             let data = read(&clip, frame).unwrap();
             assert_eq!(data.len(), 100);
@@ -654,14 +1052,10 @@ mod tests {
         let from = first + 3 * HNS_PER_SECOND;
         let to = first + 5 * HNS_PER_SECOND;
         let clip = ring.snapshot_range(from, to).unwrap();
-        assert!(clip.video[0].keyframe);
+        assert!(clip.video[0].keyframe());
         assert!(clip.start <= from);
         assert!(clip.video.iter().all(|frame| frame.pts <= to));
-        let end = clip
-            .video
-            .last()
-            .map(|frame| frame.pts + frame.duration)
-            .unwrap();
+        let end = clip.end;
         assert!(
             clip.audio[0]
                 .iter()
@@ -679,11 +1073,11 @@ mod tests {
             ring.push(audio(step * FRAME));
         }
         let clip = ring.snapshot(Duration::from_secs(10)).unwrap();
-        let end = clip.video[0].pts + clip.video[0].duration;
+        let end = clip.end;
         assert_eq!(end, 20 * FRAME);
         assert_eq!(clip.audio[0].len(), 20);
         let early = ring.snapshot_range(0, 5 * FRAME).unwrap();
-        assert_eq!(early.video[0].duration, 5 * FRAME);
+        assert_eq!(early.end - early.video[0].pts, 5 * FRAME);
     }
 
     #[test]
@@ -692,7 +1086,7 @@ mod tests {
         fill(&mut ring, 10);
         let clip = ring.keyframe_at(5 * HNS_PER_SECOND + FRAME * 3).unwrap();
         assert_eq!(clip.video.len(), 1);
-        assert!(clip.video[0].keyframe);
+        assert!(clip.video[0].keyframe());
         assert_eq!(clip.video[0].pts, 5 * HNS_PER_SECOND);
         assert!(clip.audio.is_empty());
     }
@@ -705,7 +1099,7 @@ mod tests {
         assert!(
             ring.audio[0]
                 .iter()
-                .all(|frame| matches!(frame.payload, Payload::Disk { .. }))
+                .all(|frame| frame.at != MEMORY_ONLY && frame.held.is_none())
         );
         let clip = ring.snapshot(Duration::from_secs(2)).unwrap();
         assert!(!clip.audio[0].is_empty());
@@ -720,7 +1114,7 @@ mod tests {
         let mut ring = Ring::new(Duration::from_secs(60), 1_150, 1, Some(directory.path()));
         fill(&mut ring, 5);
         let clip = ring.snapshot(Duration::from_secs(60)).unwrap();
-        assert!(clip.video[0].keyframe);
+        assert!(clip.video[0].keyframe());
         assert!(clip.video.iter().all(|frame| read(&clip, frame).is_ok()));
     }
 
@@ -796,12 +1190,12 @@ mod tests {
         ring.video
             .iter()
             .chain(ring.audio.iter().flatten())
-            .map(|frame| frame.payload.resident())
+            .map(|frame| frame.resident())
             .sum()
     }
 
     fn on_disk(frame: &Frame) -> bool {
-        matches!(frame.payload, Payload::Disk { .. })
+        frame.at != MEMORY_ONLY && frame.held.is_none()
     }
 
     fn intact(clip: &Clip) -> bool {
@@ -835,7 +1229,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut ring, _faulty) = faulty_ring(directory.path(), 1_000_000, 5_500, 2_000);
         feed(&mut ring, 0..300);
-        assert!(ring.video.front().unwrap().keyframe);
+        assert!(ring.video.front().unwrap().keyframe());
         assert!(
             ring.video
                 .iter()
@@ -843,8 +1237,9 @@ mod tests {
                 .all(|(earlier, later)| later.pts - earlier.pts == FRAME)
         );
         assert!(
-            ring.audio[0].iter().all(|frame| frame.pts + frame.duration
-                >= ring.video.front().unwrap().pts - AUDIO_SLACK_HNS)
+            ring.audio[0]
+                .iter()
+                .all(|frame| frame.end() >= ring.video.front().unwrap().pts - AUDIO_SLACK_HNS)
         );
     }
 

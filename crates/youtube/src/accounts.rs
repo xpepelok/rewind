@@ -61,19 +61,13 @@ pub struct Accounts {
 
 impl Accounts {
     pub fn load(directory: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(directory.join(ACCOUNTS_FILE)) else {
-            return Self::default();
-        };
-        let mut accounts: Self = serde_json::from_str(&text).unwrap_or_default();
+        let mut accounts: Self = crate::store::load(&directory.join(ACCOUNTS_FILE));
         accounts.repair();
         accounts
     }
 
     pub fn save(&self, directory: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(directory)?;
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        std::fs::write(directory.join(ACCOUNTS_FILE), text)
+        crate::store::save(&directory.join(ACCOUNTS_FILE), self)
     }
 
     fn repair(&mut self) {

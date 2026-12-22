@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
     App, Bounds, Context, CursorStyle, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -6,6 +7,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px,
 };
 
+use crate::platform::clipboard;
 use crate::platform::window::{self, Extent};
 use crate::theme::{FONT_FAMILY, ThemeExt, alpha};
 use crate::views::annotate::render_image;
@@ -18,6 +20,8 @@ const MIN_SIDE: i32 = 24;
 const MENU_WIDTH: f32 = 176.0;
 const MENU_ITEM: f32 = 34.0;
 const MENU_PAD: f32 = 5.0;
+
+static COPIES: AtomicU64 = AtomicU64::new(0);
 
 pub fn zoomed(natural: (i32, i32), zoom: f32) -> (i32, i32) {
     let side = |length: i32| ((length as f32 * zoom).round() as i32).max(MIN_SIDE);
@@ -84,7 +88,7 @@ pub fn open(width: u32, height: u32, bgra: Vec<u8>, at: (i32, i32), scale: f32, 
             window.focus(&focus, cx);
             Pin {
                 image: Some(image),
-                bytes: bgra,
+                bytes: Arc::new(bgra),
                 natural,
                 zoom: 1.0,
                 drag: None,
@@ -98,7 +102,7 @@ pub fn open(width: u32, height: u32, bgra: Vec<u8>, at: (i32, i32), scale: f32, 
 
 pub struct Pin {
     image: Option<Arc<RenderImage>>,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     natural: (i32, i32),
     zoom: f32,
     drag: Option<((i32, i32), Extent)>,
@@ -115,13 +119,23 @@ impl Pin {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let mut rgba = self.bytes.clone();
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        if let Ok(png) = encode_png(rgba, self.natural.0 as u32, self.natural.1 as u32) {
-            let _ = crate::platform::clipboard::copy_image(&png);
-        }
+        let bgra = self.bytes.clone();
+        let (width, height) = (self.natural.0 as u32, self.natural.1 as u32);
+        let ticket = COPIES.fetch_add(1, Ordering::Relaxed) + 1;
+        cx.background_executor()
+            .spawn(async move {
+                let bitmap = clipboard::dib_of_bgra(&bgra, width, height);
+                let mut rgba = bgra.to_vec();
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                if let Ok(png) = encode_png(rgba, width, height)
+                    && COPIES.load(Ordering::Relaxed) == ticket
+                {
+                    clipboard::copy_bitmap(&bitmap, &png).ok();
+                }
+            })
+            .detach();
         self.menu = None;
         cx.notify();
     }

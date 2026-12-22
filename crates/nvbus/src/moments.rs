@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +21,7 @@ enum Event {
 
 pub struct Moments {
     sender: mpsc::Sender<Event>,
+    stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -27,8 +30,8 @@ struct Link {
     buses: Vec<Bus>,
 }
 
-fn connect(plugins: &Path, sender: &mpsc::Sender<Event>) -> Option<Link> {
-    let host = Host::start(plugins.to_path_buf()).ok()?;
+fn connect(plugins: &Path, sender: &mpsc::Sender<Event>, stop: &AtomicBool) -> Option<Link> {
+    let host = Host::start_unless(plugins, stop).ok()?;
     let buses = SERVERS
         .iter()
         .enumerate()
@@ -45,6 +48,7 @@ fn connect(plugins: &Path, sender: &mpsc::Sender<Event>) -> Option<Link> {
 
 struct Worker {
     plugins: PathBuf,
+    stop: Arc<AtomicBool>,
     sender: mpsc::Sender<Event>,
     heard: Box<dyn Fn(Moment) + Send>,
     desk: Desk,
@@ -80,7 +84,7 @@ impl Worker {
             self.tell(left);
         }
         if self.link.is_none() && Instant::now() >= self.retry_at {
-            self.link = connect(&self.plugins, &self.sender);
+            self.link = connect(&self.plugins, &self.sender, &self.stop);
             self.retry_at = Instant::now() + RETRY;
         }
         if self.desk.process != 0 && !running(self.desk.process) {
@@ -114,8 +118,10 @@ impl Moments {
         heard: impl Fn(Moment) + Send + 'static,
     ) -> Self {
         let (sender, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             plugins,
+            stop: stop.clone(),
             sender: sender.clone(),
             heard: Box::new(heard),
             desk: Desk::new(choice),
@@ -126,7 +132,11 @@ impl Moments {
             .name("rewind-moments".to_owned())
             .spawn(move || worker.run(events))
             .ok();
-        Self { sender, worker }
+        Self {
+            sender,
+            stop,
+            worker,
+        }
     }
 
     pub fn choose(&self, choice: Choice) {
@@ -136,6 +146,7 @@ impl Moments {
 
 impl Drop for Moments {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         let _ = self.sender.send(Event::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

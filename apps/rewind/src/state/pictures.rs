@@ -234,13 +234,17 @@ impl Rewind {
                     bytes_of(&path, png).and_then(|bytes| clipboard::copy_image(&bytes))
                 })
                 .await;
-            this.update(cx, |rewind, cx| match outcome {
-                Ok(()) => rewind.toast(Icon::Photo, msg::COPIED, None, false, cx),
-                Err(error) => rewind.toast(Icon::Photo, msg::COPY_FAILED, Some(error), true, cx),
-            })
-            .ok();
+            this.update(cx, |rewind, cx| rewind.report_copy(outcome, cx))
+                .ok();
         })
         .detach();
+    }
+
+    pub(super) fn report_copy(&mut self, outcome: Result<(), String>, cx: &mut Context<Self>) {
+        match outcome {
+            Ok(()) => self.toast(Icon::Photo, msg::COPIED, None, false, cx),
+            Err(error) => self.toast(Icon::Photo, msg::COPY_FAILED, Some(error), true, cx),
+        }
     }
 
     pub fn save_image(
@@ -371,6 +375,7 @@ impl Rewind {
         let published = format!("Скриншот опубликован на {}", host.label());
         let not_published = format!("Скриншот не опубликован на {}", host.label());
         self.shares.insert(path.clone(), 0.0);
+        self.guard_files();
         cx.notify();
         let progress = Arc::new(Mutex::new(0.0f32));
         let result: Arc<Mutex<Option<Result<share::Uploaded, String>>>> =

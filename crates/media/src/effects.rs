@@ -13,37 +13,51 @@ pub struct Image<'a> {
     pub height: u32,
 }
 
-const RECIPROCAL_SHIFT: u32 = 23;
+const FULL_SUM_SPAN: usize = 2 * BLUR_MAX_RADIUS as usize + 1;
+const _: () = assert!(FULL_SUM_SPAN * u8::MAX as usize <= u16::MAX as usize);
 
-fn reciprocal(radius: usize) -> u32 {
-    debug_assert!(radius <= BLUR_MAX_RADIUS as usize);
-    (1u32 << RECIPROCAL_SHIFT) / (2 * radius as u32 + 1) + 1
+#[derive(Clone, Copy)]
+struct Reciprocal {
+    scale: u16,
+    shift: u32,
 }
 
-fn box_pass(line: &mut [[u8; 3]], scratch: &mut Vec<[u8; 3]>, radius: usize) {
-    let len = line.len();
-    if len < 2 {
+impl Reciprocal {
+    fn of(radius: usize) -> Self {
+        debug_assert!((1..=BLUR_MAX_RADIUS as usize).contains(&radius));
+        let span = 2 * radius as u32 + 1;
+        let shift = span.ilog2();
+        Self {
+            scale: ((1u32 << (16 + shift)) / span + 1) as u16,
+            shift,
+        }
+    }
+
+    fn average(self, sum: u16) -> u8 {
+        (((u32::from(sum) * u32::from(self.scale)) >> 16) as u16 >> self.shift) as u8
+    }
+}
+
+fn box_pass(line: &mut [[u8; 3]], padded: &mut Vec<[u8; 3]>, radius: usize) {
+    let (Some(first), Some(last)) = (line.first().copied(), line.last().copied()) else {
         return;
-    }
-    scratch.clear();
-    scratch.extend_from_slice(line);
-    let last = len - 1;
-    let scale = reciprocal(radius);
-    let mut sum = [0u32; 3];
-    for offset in -(radius as isize)..=(radius as isize) {
-        let value = scratch[offset.clamp(0, last as isize) as usize];
-        for channel in 0..3 {
-            sum[channel] += u32::from(value[channel]);
+    };
+    padded.clear();
+    padded.extend(std::iter::repeat_n(first, radius));
+    padded.extend_from_slice(line);
+    padded.extend(std::iter::repeat_n(last, radius + 1));
+    let reciprocal = Reciprocal::of(radius);
+    let span = 2 * radius + 1;
+    let mut sum = [0u16; 3];
+    for value in &padded[..span] {
+        for (total, channel) in sum.iter_mut().zip(value) {
+            *total += u16::from(*channel);
         }
     }
-    for (index, value) in line.iter_mut().enumerate() {
+    for ((value, add), remove) in line.iter_mut().zip(&padded[span..]).zip(&padded[..]) {
+        *value = sum.map(|total| reciprocal.average(total));
         for channel in 0..3 {
-            value[channel] = ((sum[channel] * scale) >> RECIPROCAL_SHIFT) as u8;
-        }
-        let add = scratch[(index + radius + 1).min(last)];
-        let remove = scratch[index.saturating_sub(radius)];
-        for channel in 0..3 {
-            sum[channel] = sum[channel] + u32::from(add[channel]) - u32::from(remove[channel]);
+            sum[channel] = sum[channel] - u16::from(remove[channel]) + u16::from(add[channel]);
         }
     }
 }
@@ -67,85 +81,60 @@ fn blurred_block(image: &Image, rect: PixelRect, radius: usize) -> Vec<[u8; 3]> 
         for (value, pixel) in line.iter_mut().zip(source.as_chunks::<BYTES>().0) {
             *value = [pixel[0], pixel[1], pixel[2]];
         }
+        box_pass(line, &mut Vec::new(), radius);
     });
-    let mut copy = Vec::with_capacity(w * h);
-    for _ in 0..BLUR_PASSES {
-        blur_lines(&mut block, w, radius);
-        blur_columns(&mut block, &mut copy, w, radius);
+    let mut copy = vec![[0u8; 3]; w * h];
+    for pass in 1..=BLUR_PASSES {
+        blur_columns(&block, &mut copy, w, radius, pass < BLUR_PASSES);
+        std::mem::swap(&mut block, &mut copy);
     }
     block
 }
 
-fn blur_lines(block: &mut [[u8; 3]], length: usize, radius: usize) {
-    let lines = block.len() / length;
-    let threads = workers(block.len() * BLUR_COST).min(lines);
-    if threads <= 1 {
-        let mut scratch = Vec::with_capacity(length);
-        for line in block.chunks_mut(length) {
-            box_pass(line, &mut scratch, radius);
-        }
-        return;
-    }
-    let per = lines.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for part in block.chunks_mut(per * length) {
-            scope.spawn(move || {
-                let mut scratch = Vec::with_capacity(length);
-                for line in part.chunks_mut(length) {
-                    box_pass(line, &mut scratch, radius);
-                }
-            });
-        }
-    });
-}
-
-fn blur_columns(block: &mut [[u8; 3]], copy: &mut Vec<[u8; 3]>, width: usize, radius: usize) {
-    let height = block.len() / width;
-    if height < 2 {
-        return;
-    }
-    copy.clear();
-    copy.extend_from_slice(block);
-    let source = &copy[..];
+fn blur_columns(
+    source: &[[u8; 3]],
+    target: &mut [[u8; 3]],
+    width: usize,
+    radius: usize,
+    then_lines: bool,
+) {
+    let height = source.len() / width;
     let last = height - 1;
-    let scale = reciprocal(radius);
-    let row = |index: usize| &source[index * width..(index + 1) * width];
+    let reciprocal = Reciprocal::of(radius);
+    let row = |index: usize| source[index * width..(index + 1) * width].as_flattened();
     let run = |first: usize, part: &mut [[u8; 3]]| {
-        let mut sums = vec![[0u32; 3]; width];
+        let mut sums = vec![0u16; width * 3];
+        let mut padded = Vec::new();
         for offset in -(radius as isize)..=(radius as isize) {
             let line = row((first as isize + offset).clamp(0, last as isize) as usize);
             for (sum, value) in sums.iter_mut().zip(line) {
-                for channel in 0..3 {
-                    sum[channel] += u32::from(value[channel]);
-                }
+                *sum += u16::from(*value);
             }
         }
-        for (step, target) in part.chunks_exact_mut(width).enumerate() {
+        for (step, line) in part.chunks_exact_mut(width).enumerate() {
             let index = first + step;
-            for (value, sum) in target.iter_mut().zip(&sums) {
-                for channel in 0..3 {
-                    value[channel] = ((sum[channel] * scale) >> RECIPROCAL_SHIFT) as u8;
-                }
+            for (value, sum) in line.as_flattened_mut().iter_mut().zip(&sums) {
+                *value = reciprocal.average(*sum);
+            }
+            if then_lines {
+                box_pass(line, &mut padded, radius);
             }
             let add = row((index + radius + 1).min(last));
             let remove = row(index.saturating_sub(radius));
             for ((sum, plus), minus) in sums.iter_mut().zip(add).zip(remove) {
-                for channel in 0..3 {
-                    sum[channel] =
-                        sum[channel] + u32::from(plus[channel]) - u32::from(minus[channel]);
-                }
+                *sum = *sum - u16::from(*minus) + u16::from(*plus);
             }
         }
     };
-    let threads = workers(block.len() * BLUR_COST).min(height);
+    let threads = workers(source.len() * BLUR_COST).min(height);
     if threads <= 1 {
-        run(0, block);
+        run(0, target);
         return;
     }
     let per = height.div_ceil(threads);
     let run = &run;
     std::thread::scope(|scope| {
-        for (index, part) in block.chunks_mut(per * width).enumerate() {
+        for (index, part) in target.chunks_mut(per * width).enumerate() {
             scope.spawn(move || run(index * per, part));
         }
     });
@@ -197,16 +186,9 @@ pub fn blur_polyline(image: &mut Image, points: &[(f32, f32)], thickness: f32) {
     rows_parallel_with(rows, stride, cost, |offset, line| {
         let row = mask.y0 + offset as u32;
         for column in mask.x0..mask.x1 {
-            let amount = mask.at(column, row);
-            if amount <= 0.0 {
-                continue;
-            }
             let value = block[(row - rect.y) as usize * w + (column - rect.x) as usize];
             let at = column as usize * BYTES;
-            for (channel, target) in line[at..at + 3].iter_mut().zip(value) {
-                *channel =
-                    (f32::from(*channel) * (1.0 - amount) + f32::from(target) * amount) as u8;
-            }
+            mix(&mut line[at..at + BYTES], value, mask.at(column, row));
         }
     });
 }
@@ -329,6 +311,15 @@ pub fn paint_polyline(
     }
 }
 
+pub(crate) fn mix(pixel: &mut [u8], target: [u8; 3], amount: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    for (channel, target) in pixel[..3].iter_mut().zip(target) {
+        *channel = (f32::from(*channel) * (1.0 - amount) + f32::from(target) * amount) as u8;
+    }
+}
+
 pub(crate) fn paint_mask(image: &mut Image, mask: &Coverage, color: [u8; 3], opacity: f32) {
     let stride = image.width as usize * BYTES;
     let span = (mask.x1 - mask.x0) as usize;
@@ -344,14 +335,7 @@ pub(crate) fn paint_mask(image: &mut Image, mask: &Coverage, color: [u8; 3], opa
             .iter_mut()
             .zip(values)
         {
-            let amount = value * opacity;
-            if amount <= 0.0 {
-                continue;
-            }
-            for (channel, target) in pixel[..3].iter_mut().zip([blue, green, red]) {
-                *channel =
-                    (f32::from(*channel) * (1.0 - amount) + f32::from(target) * amount) as u8;
-            }
+            mix(pixel, [blue, green, red], value * opacity);
         }
     });
 }
@@ -414,7 +398,7 @@ pub(crate) fn rows_parallel(
     rows_parallel_with(out, row_bytes, cost, work);
 }
 
-fn rows_parallel_with<T: Send>(
+pub(crate) fn rows_parallel_with<T: Send>(
     out: &mut [T],
     row: usize,
     cost: usize,
@@ -466,20 +450,25 @@ pub fn scale_into(plane: &Plane, rect: PixelRect, out_width: u32, out_height: u3
     }
     let columns = spans(out_width, rect.width, rect.x);
     let rows = spans(out_height, rect.height, rect.y);
+    let (left, width) = (rect.x as usize, rect.width as usize);
     rows_parallel(out, out_row, |y, line| {
         let (top, bottom) = rows[y];
-        for (pixel, &(left, right)) in line.as_chunks_mut::<BYTES>().0.iter_mut().zip(&columns) {
+        let mut totals = vec![[0u32; BYTES]; width];
+        for row in top..bottom {
+            let start = plane.line(row) + left * BYTES;
+            let source = &plane.bytes[start..start + width * BYTES];
+            for (total, value) in totals.as_flattened_mut().iter_mut().zip(source) {
+                *total += u32::from(*value);
+            }
+        }
+        for (pixel, &(from, to)) in line.as_chunks_mut::<BYTES>().0.iter_mut().zip(&columns) {
             let mut sum = [0u32; BYTES];
-            for row in top..bottom {
-                let start = plane.line(row);
-                let source = &plane.bytes[start + left * BYTES..start + right * BYTES];
-                for value in source.as_chunks::<BYTES>().0 {
-                    for (total, channel) in sum.iter_mut().zip(value) {
-                        *total += u32::from(*channel);
-                    }
+            for value in &totals[from - left..to - left] {
+                for (total, channel) in sum.iter_mut().zip(value) {
+                    *total += channel;
                 }
             }
-            let count = ((bottom - top) * (right - left)) as u32;
+            let count = ((bottom - top) * (to - from)) as u32;
             *pixel = sum.map(|total| (total / count) as u8);
         }
     });
@@ -696,6 +685,65 @@ mod tests {
             }
         }
         block
+    }
+
+    #[test]
+    fn averaging_matches_the_exact_division_for_every_sum() {
+        for radius in 1..=BLUR_MAX_RADIUS as usize {
+            let reciprocal = Reciprocal::of(radius);
+            let span = 2 * radius as u32 + 1;
+            let wide = (1u32 << 23) / span + 1;
+            for sum in 0..=span * 255 {
+                let expected = sum / span;
+                assert_eq!((sum * wide) >> 23, expected);
+                assert_eq!(u32::from(reciprocal.average(sum as u16)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn blur_matches_a_plain_box_blur_on_blocks_thinner_than_its_radius() {
+        for (width, height) in [(1u32, 40u32), (40, 1), (1, 1), (2, 2), (7, 5)] {
+            let mut pixels = noise(width, height);
+            let rect = PixelRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            for radius in [4usize, 48] {
+                let expected = plain_box_blur(&pixels, width, rect, radius);
+                let image = Image {
+                    pixels: &mut pixels,
+                    width,
+                    height,
+                };
+                let block: Vec<_> = blurred_block(&image, rect, radius)
+                    .into_iter()
+                    .map(|value| value.map(u32::from))
+                    .collect();
+                assert_eq!(block, expected, "{width}x{height} radius {radius}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_widest_blur_keeps_a_white_picture_white() {
+        let (width, height) = (300u32, 280u32);
+        let mut pixels = vec![255u8; (width * height * 4) as usize];
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let image = Image {
+            pixels: &mut pixels,
+            width,
+            height,
+        };
+        let block = blurred_block(&image, rect, BLUR_MAX_RADIUS as usize);
+        assert!(block.iter().all(|value| *value == [255; 3]));
     }
 
     #[test]

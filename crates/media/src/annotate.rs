@@ -1,5 +1,5 @@
 use crate::edit::Area;
-use crate::effects::{Image, blur, blur_polyline, crop, paint_polyline};
+use crate::effects::{Image, blur, blur_polyline, crop, mix, paint_polyline, rows_parallel_with};
 
 pub const MARKER_OPACITY: f32 = 0.35;
 pub const LINE_HEIGHT: f32 = 1.33;
@@ -10,6 +10,7 @@ const ARROW_MIN_HEAD: f32 = 12.0;
 const ARROW_ANGLE: f32 = 0.5;
 const DARK_LUMA: f32 = 0.6;
 const MIN_BLOCK: u32 = 2;
+const FILL_COST: usize = 16;
 
 pub type TextPainter = dyn Fn(&mut Image, &str, (f32, f32), f32, &TextStyle, Anchor);
 
@@ -313,14 +314,12 @@ pub fn counter_outline(
 }
 
 fn blend_pixel(image: &mut Image, x: u32, y: u32, color: [u8; 3], amount: f32) {
-    if amount <= 0.0 || x >= image.width || y >= image.height {
+    if x >= image.width || y >= image.height {
         return;
     }
     let at = (y as usize * image.width as usize + x as usize) * 4;
     let [red, green, blue] = color;
-    for (channel, target) in image.pixels[at..at + 3].iter_mut().zip([blue, green, red]) {
-        *channel = (f32::from(*channel) * (1.0 - amount) + f32::from(target) * amount) as u8;
-    }
+    mix(&mut image.pixels[at..at + 4], [blue, green, red], amount);
 }
 
 fn fill_rounded(image: &mut Image, area: Area, radius: f32, color: [u8; 3]) {
@@ -331,20 +330,26 @@ fn fill_rounded(image: &mut Image, area: Area, radius: f32, color: [u8; 3]) {
         .min(rect.width as f32 / 2.0)
         .min(rect.height as f32 / 2.0)
         .max(0.0);
-    for y in rect.y..rect.y + rect.height {
-        for x in rect.x..rect.x + rect.width {
+    let [red, green, blue] = color;
+    let stride = image.width as usize * 4;
+    let rows = &mut image.pixels[rect.y as usize * stride..][..rect.height as usize * stride];
+    let cost = rect.width as usize * rect.height as usize * FILL_COST;
+    rows_parallel_with(rows, stride, cost, |row, line| {
+        let py = (rect.y + row as u32) as f32 + 0.5;
+        let cy = py.clamp(top + radius, bottom - radius);
+        let pixels = line[rect.x as usize * 4..][..rect.width as usize * 4].as_chunks_mut::<4>();
+        for (x, pixel) in (rect.x..).zip(pixels.0) {
             let coverage = if radius < 0.5 {
                 1.0
             } else {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let px = x as f32 + 0.5;
                 let cx = px.clamp(left + radius, right - radius);
-                let cy = py.clamp(top + radius, bottom - radius);
                 let distance = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
                 (radius - distance + 0.5).clamp(0.0, 1.0)
             };
-            blend_pixel(image, x, y, color, coverage);
+            mix(pixel, [blue, green, red], coverage);
         }
-    }
+    });
 }
 
 fn pixelate(image: &mut Image, area: Area, block: u32) {
@@ -581,7 +586,7 @@ mod tests {
     #[test]
     fn rendering_draws_then_crops() {
         let (width, height) = (40u32, 20u32);
-        let mut pixels = black(width, height);
+        let pixels = black(width, height);
         let marks = [Mark::Stroke {
             shape: Shape::Line,
             points: vec![(0.0, 0.5), (1.0, 0.5)],
@@ -603,7 +608,7 @@ mod tests {
     #[test]
     fn the_marker_is_translucent() {
         let (width, height) = (20u32, 20u32);
-        let mut pixels = black(width, height);
+        let pixels = black(width, height);
         let marks = [Mark::Stroke {
             shape: Shape::Marker,
             points: vec![(0.1, 0.5), (0.9, 0.5)],
@@ -618,7 +623,7 @@ mod tests {
     #[test]
     fn inverting_and_filling_stay_inside_their_area() {
         let (width, height) = (20u32, 20u32);
-        let mut pixels = black(width, height);
+        let pixels = black(width, height);
         let (out, _, _) = render(
             pixels.clone(),
             width,
@@ -629,7 +634,7 @@ mod tests {
         );
         assert_eq!(out[at(width, 2, 10)], 255);
         assert_eq!(out[at(width, 15, 10)], 0);
-        let mut pixels = black(width, height);
+        let pixels = black(width, height);
         let fill = Mark::Fill {
             area: HALF,
             color: [0, 0, 255],
@@ -641,9 +646,61 @@ mod tests {
     }
 
     #[test]
+    fn rounded_fills_match_the_formula_pixel_by_pixel() {
+        let color = [200, 90, 30];
+        for (width, height) in [(61u32, 47u32), (400, 300)] {
+            for radius in [0.0f32, 0.4, 9.5, 1000.0] {
+                let area = Area {
+                    x: 0.13,
+                    y: 0.21,
+                    width: 0.7,
+                    height: 0.6,
+                };
+                let mut pixels: Vec<u8> = (0..width * height * 4).map(|i| (i * 37) as u8).collect();
+                let mut expected = pixels.clone();
+                let rect = area.pixels(width, height);
+                let (left, top) = (rect.x as f32, rect.y as f32);
+                let (right, bottom) = (left + rect.width as f32, top + rect.height as f32);
+                let r = radius
+                    .min(rect.width as f32 / 2.0)
+                    .min(rect.height as f32 / 2.0);
+                for y in rect.y..rect.y + rect.height {
+                    for x in rect.x..rect.x + rect.width {
+                        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                        let cx = px.clamp(left + r, right - r);
+                        let cy = py.clamp(top + r, bottom - r);
+                        let distance = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                        let amount = if r < 0.5 {
+                            1.0
+                        } else {
+                            (r - distance + 0.5).clamp(0.0, 1.0)
+                        };
+                        let start = at(width, x, y);
+                        for (channel, target) in expected[start..start + 3]
+                            .iter_mut()
+                            .zip([color[2], color[1], color[0]])
+                        {
+                            *channel = (f32::from(*channel) * (1.0 - amount)
+                                + f32::from(target) * amount)
+                                as u8;
+                        }
+                    }
+                }
+                let mut image = Image {
+                    pixels: &mut pixels,
+                    width,
+                    height,
+                };
+                fill_rounded(&mut image, area, radius, color);
+                assert_eq!(pixels, expected, "{width}x{height} radius {radius}");
+            }
+        }
+    }
+
+    #[test]
     fn pixelating_averages_whole_blocks() {
         let (width, height) = (20u32, 20u32);
-        let mut pixels: Vec<u8> = (0..width * height)
+        let pixels: Vec<u8> = (0..width * height)
             .flat_map(|index| {
                 let value = if index % 2 == 0 { 0 } else { 200 };
                 [value, value, value, 255]
@@ -662,7 +719,7 @@ mod tests {
     #[test]
     fn blur_strokes_are_effects_that_move_and_smear_their_path() {
         let (width, height) = (40u32, 40u32);
-        let mut pixels: Vec<u8> = (0..width * height)
+        let pixels: Vec<u8> = (0..width * height)
             .flat_map(|index| {
                 let value = if (index % width / 2 + index / width / 2) % 2 == 0 {
                     0
@@ -697,7 +754,7 @@ mod tests {
     }
 
     fn rendered(marks: &[Mark]) -> Vec<u8> {
-        let mut pixels = black(SIDE, SIDE);
+        let pixels = black(SIDE, SIDE);
         render(pixels.clone(), SIDE, SIDE, marks, None, &no_text).0
     }
 
@@ -764,7 +821,7 @@ mod tests {
     #[test]
     fn counters_fill_a_circle_and_pick_a_readable_digit_color() {
         let (width, height) = (40u32, 40u32);
-        let mut pixels = black(width, height);
+        let pixels = black(width, height);
         let mark = Mark::Counter {
             center: (0.5, 0.5),
             tail: Some((0.95, 0.95)),

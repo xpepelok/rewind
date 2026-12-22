@@ -15,6 +15,7 @@ mod update;
 mod uploads;
 mod views;
 mod watchdog;
+mod writer;
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;

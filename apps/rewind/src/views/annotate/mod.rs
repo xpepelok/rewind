@@ -493,10 +493,11 @@ fn covers(baked: &[Mark], marks: &[Mark], moving: Option<usize>) -> bool {
             .all(|(index, (old, new))| moving == Some(index) || extends(old, new))
 }
 
-fn loose(baked: &[Mark], marks: &[Mark]) -> Vec<Mark> {
+fn loose(baked: &[Mark], marks: &[Mark], wanted: fn(&Mark) -> bool) -> Vec<Mark> {
     marks
         .iter()
         .enumerate()
+        .filter(|(_, mark)| wanted(mark))
         .filter_map(|(index, mark)| match baked.get(index) {
             Some(old) => unbaked(old, mark),
             None => Some(mark.clone()),
@@ -740,16 +741,16 @@ impl Board {
         self.shown_base().map(|base| base.image.clone())
     }
 
-    fn loose(&self) -> Vec<Mark> {
+    fn loose(&self, wanted: fn(&Mark) -> bool) -> Vec<Mark> {
         let baked = self.shown_base().map_or(&[][..], |base| &base.marks);
-        loose(baked, &self.marks)
+        loose(baked, &self.marks, wanted)
     }
 
     pub fn refresh_base<T: Annotate>(&mut self, window: &mut Window, cx: &mut Context<T>) {
         if self.moving_baked() || self.base_pending.is_some() {
             return;
         }
-        let baked = baked_prefix(&self.marks).to_vec();
+        let baked = baked_prefix(&self.marks);
         if baked.is_empty() {
             self.drop_base(window, cx);
             return;
@@ -761,6 +762,7 @@ impl Board {
             return;
         };
         let (pixels, width, height) = (source.pixels.clone(), source.width, source.height);
+        let baked = baked.to_vec();
         self.base_pending = Some(baked.clone());
         cx.spawn_in(window, async move |this, cx| {
             let job = baked.clone();
@@ -1519,8 +1521,33 @@ mod tests {
     fn drawings_baked_under_an_effect_are_not_painted_again() {
         let blur = Mark::Blur(Area::FULL);
         let marks = [pen(0.2), blur, pen(0.4)];
-        assert_eq!(loose(&marks[..2], &marks), vec![pen(0.4)]);
-        assert_eq!(loose(&[], &marks), marks.to_vec());
+        assert_eq!(loose(&marks[..2], &marks, |_| true), vec![pen(0.4)]);
+        assert_eq!(loose(&[], &marks, |_| true), marks.to_vec());
+    }
+
+    #[test]
+    fn asking_for_some_marks_gives_the_same_ones_as_sorting_them_out_later() {
+        let label = |number| Mark::Counter {
+            center: (0.5, 0.5),
+            tail: None,
+            radius: 0.1,
+            number,
+            color: [0, 0, 0],
+        };
+        let labels = |mark: &Mark| matches!(mark, Mark::Counter { .. });
+        let baked = [label(1), pen(0.2), label(2), Mark::Blur(Area::FULL)];
+        let marks = [
+            label(1),
+            pen(0.3),
+            label(3),
+            Mark::Blur(Area::FULL),
+            pen(0.4),
+            label(4),
+        ];
+        let mut all = loose(&baked, &marks, |_| true);
+        all.retain(labels);
+        assert_eq!(loose(&baked, &marks, labels), all);
+        assert_eq!(all, vec![label(3), label(4)]);
     }
 
     #[test]
@@ -1529,7 +1556,7 @@ mod tests {
         let marks = [pen(0.2), brush(&[(0.1, 0.1), (0.2, 0.2), (0.3, 0.3)])];
         assert!(covers(&baked, &marks, None));
         assert_eq!(
-            loose(&baked, &marks),
+            loose(&baked, &marks, |_| true),
             vec![brush(&[(0.2, 0.2), (0.3, 0.3)])]
         );
     }
@@ -1544,7 +1571,10 @@ mod tests {
         let moved = [pen(0.2), Mark::Invert(Area::FULL)];
         assert!(!covers(&baked, &moved, None));
         assert!(covers(&baked, &moved, Some(1)));
-        assert_eq!(loose(&baked, &moved), vec![Mark::Invert(Area::FULL)]);
+        assert_eq!(
+            loose(&baked, &moved, |_| true),
+            vec![Mark::Invert(Area::FULL)]
+        );
     }
 
     #[test]
@@ -1561,7 +1591,7 @@ mod tests {
             &base,
             width,
             height,
-            &loose(baked_prefix(&marks), &marks),
+            &loose(baked_prefix(&marks), &marks, |_| true),
             None,
         );
         assert_eq!(whole, rest);

@@ -5,11 +5,10 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use rewind_trace::{Traced, trace};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_INVALID_CALL,
     DXGI_ERROR_MODE_CHANGE_IN_PROGRESS, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
@@ -25,12 +24,13 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, w};
 
 use crate::audio::{self, AudioControls, AudioSetup};
+use crate::catalog;
 use crate::clock;
 use crate::com::Runtime;
 use crate::convert::{Converter, fit};
 use crate::device::Gpu;
 use crate::duplication::{Acquired, Duplicator};
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, Output};
 use crate::error::{CaptureError, Result};
 use crate::foreground;
 use crate::format::{AudioFormat, HNS_PER_SECOND, Packet, VideoCodec, VideoFormat};
@@ -59,6 +59,8 @@ const MEMORY_SHARE: u64 = 4;
 const STARTUP_GRACE: Duration = Duration::from_secs(4);
 const STALL_AFTER: Duration = Duration::from_secs(5);
 const AREA: &str = "recorder";
+const BATCH_DELAY: Duration = Duration::from_millis(50);
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const LOSS_DELAY_MAX: Duration = Duration::from_millis(500);
 const LOSS_FORGOTTEN: Duration = Duration::from_secs(2);
 const LOSS_PATIENCE: Duration = Duration::from_secs(10);
@@ -80,12 +82,7 @@ fn renewable(error: &CaptureError) -> bool {
     loss(error) != Loss::Real && !device_gone(error)
 }
 
-fn renew(
-    shared: &Shared,
-    gpu: &Gpu,
-    size: (u32, u32),
-    lost: u32,
-) -> Result<Option<Duplicator>> {
+fn renew(shared: &Shared, gpu: &Gpu, size: (u32, u32), lost: u32) -> Result<Option<Duplicator>> {
     let since = Instant::now();
     let mut delay = (RENEW_DELAY * lost).min(LOSS_DELAY_MAX);
     loop {
@@ -328,8 +325,81 @@ struct Requests {
     thumbnail: Option<PathBuf>,
 }
 
+enum Delivery {
+    Format(VideoFormat),
+    Packets(Vec<Packet>),
+}
+
+#[derive(Default)]
+struct Backlog {
+    deliveries: Vec<Delivery>,
+    bytes: usize,
+    parked: bool,
+    prompt: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Inbox {
+    backlog: Mutex<Backlog>,
+    bell: Condvar,
+}
+
+impl Inbox {
+    fn send(&self, delivery: Delivery) {
+        let mut backlog = self.backlog.lock();
+        if backlog.closed {
+            return;
+        }
+        if let Delivery::Packets(packets) = &delivery {
+            backlog.bytes += packets
+                .iter()
+                .map(|packet| packet.data.len())
+                .sum::<usize>();
+        }
+        backlog.deliveries.push(delivery);
+        if backlog.parked || backlog.prompt || backlog.bytes >= BATCH_BYTES {
+            self.bell.notify_one();
+        }
+    }
+
+    fn take(&self) -> Vec<Delivery> {
+        let mut backlog = self.backlog.lock();
+        backlog.bytes = 0;
+        std::mem::take(&mut backlog.deliveries)
+    }
+
+    fn set_prompt(&self, prompt: bool) {
+        self.backlog.lock().prompt = prompt;
+    }
+
+    fn close(&self) {
+        self.backlog.lock().closed = true;
+        self.bell.notify_one();
+    }
+
+    fn wait(&self, idle: bool) -> bool {
+        let mut backlog = self.backlog.lock();
+        if idle {
+            while backlog.deliveries.is_empty() && !backlog.closed {
+                backlog.parked = true;
+                self.bell.wait(&mut backlog);
+                backlog.parked = false;
+            }
+        }
+        let deadline = Instant::now() + BATCH_DELAY;
+        while !backlog.closed
+            && backlog.bytes < BATCH_BYTES
+            && !(backlog.prompt && !backlog.deliveries.is_empty())
+            && !self.bell.wait_until(&mut backlog, deadline).timed_out()
+        {}
+        !backlog.closed
+    }
+}
+
 struct Recording {
-    sender: mpsc::Sender<Packet>,
+    sender: mpsc::Sender<Output>,
+    briefed: bool,
     path: PathBuf,
     started: Instant,
 }
@@ -379,7 +449,7 @@ struct Shared {
     failed_window: Mutex<Option<isize>>,
     started: Instant,
     wake: Wake,
-    sink: Mutex<Option<mpsc::Sender<Vec<Packet>>>>,
+    inbox: Inbox,
     events: Events,
 }
 
@@ -391,22 +461,83 @@ pub struct ReplayWindow {
 }
 
 impl Shared {
-    fn push(&self, packet: Packet) {
-        self.push_all(vec![packet]);
-    }
-
-    fn push_all(&self, packets: Vec<Packet>) {
-        if let Some(sink) = self.sink.lock().as_ref() {
-            sink.send(packets).ok();
+    fn new(
+        config: RecorderConfig,
+        controls: Arc<AudioControls>,
+        replay: bool,
+        events: impl Fn(RecorderEvent) + Send + Sync + 'static,
+    ) -> Self {
+        let ring = config.ring();
+        Self {
+            config,
+            controls,
+            stop: AtomicBool::new(false),
+            replay: AtomicBool::new(replay),
+            saving: AtomicBool::new(false),
+            monitor: AtomicBool::new(false),
+            ring: Mutex::new(ring),
+            video_format: Mutex::new(None),
+            audio_formats: Mutex::new(Vec::new()),
+            recording: Mutex::new(None),
+            requests: Mutex::new(Requests::default()),
+            stats: Mutex::new(Stats::default()),
+            pulse: Mutex::new(None),
+            failure: Mutex::new(None),
+            marks: Mutex::new(Vec::new()),
+            failed_window: Mutex::new(None),
+            started: Instant::now(),
+            wake: Wake::default(),
+            inbox: Inbox::default(),
+            events: Box::new(events),
         }
     }
 
-    fn store(&self, packet: Packet) {
+    fn deliver(&self, output: Output) {
+        self.inbox.send(match output {
+            Output::Format(format) => Delivery::Format(format),
+            Output::Packet(packet) => Delivery::Packets(vec![packet]),
+        });
+    }
+
+    fn ring(&self) -> MutexGuard<'_, Ring> {
+        let mut ring = self.ring.lock();
+        self.absorb(&mut ring, false);
+        ring
+    }
+
+    fn absorb(&self, ring: &mut Ring, may_open: bool) -> bool {
+        let deliveries = self.inbox.take();
+        let any = !deliveries.is_empty();
+        for delivery in deliveries {
+            match delivery {
+                Delivery::Format(format) => {
+                    if let Some(recording) = self.recording.lock().as_mut() {
+                        recording.briefed = true;
+                        recording.sender.send(Output::Format(format.clone())).ok();
+                    }
+                    ring.adopt(format);
+                }
+                Delivery::Packets(packets) => {
+                    for packet in packets {
+                        self.store(ring, packet, may_open);
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    fn store(&self, ring: &mut Ring, packet: Packet, may_open: bool) {
+        if let Some(recording) = self.recording.lock().as_mut() {
+            if !std::mem::replace(&mut recording.briefed, true)
+                && let Some(format) = ring.format()
+            {
+                recording.sender.send(Output::Format(format.clone())).ok();
+            }
+            recording.sender.send(Output::Packet(packet.clone())).ok();
+        }
         if self.replay.load(Ordering::Relaxed) {
-            self.ring.lock().push(packet.clone());
-        }
-        if let Some(recording) = self.recording.lock().as_ref() {
-            recording.sender.send(packet).ok();
+            ring.admit(packet, may_open);
         }
     }
 
@@ -441,7 +572,7 @@ impl Shared {
         snapshot: impl FnOnce(&Ring) -> Option<crate::ring::Clip>,
         start_over: bool,
     ) -> Option<crate::ring::Clip> {
-        let mut ring = self.ring.lock();
+        let mut ring = self.ring();
         let clip = snapshot(&ring);
         if start_over && clip.is_some() {
             self.start_over(&mut ring);
@@ -487,10 +618,11 @@ impl Previews {
             .iter()
             .enumerate()
             .map(|(index, time)| {
-                let clip = self.shared.ring.lock().keyframe_at(*time)?;
+                let clip = self.shared.ring().keyframe_at(*time)?;
+                let video = clip.format.as_ref().unwrap_or(&video);
                 let movie = directory.join(format!("{index}.mp4"));
                 let picture = directory.join(format!("{index}.png"));
-                let made = write_clip(&movie, &video, &[], &clip).is_ok()
+                let made = write_clip(&movie, video, &[], &clip).is_ok()
                     && rewind_media::thumbnail(&movie, Duration::ZERO, width, &picture).is_ok();
                 std::fs::remove_file(&movie).ok();
                 made.then_some(picture)
@@ -513,30 +645,8 @@ impl Recorder {
             free_space(&config.temp),
             free_memory()
         );
-        let ring = config.ring();
-        let (sink, packets) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            config,
-            controls,
-            stop: AtomicBool::new(false),
-            replay: AtomicBool::new(replay),
-            saving: AtomicBool::new(false),
-            monitor: AtomicBool::new(false),
-            ring: Mutex::new(ring),
-            video_format: Mutex::new(None),
-            audio_formats: Mutex::new(Vec::new()),
-            recording: Mutex::new(None),
-            requests: Mutex::new(Requests::default()),
-            stats: Mutex::new(Stats::default()),
-            pulse: Mutex::new(None),
-            failure: Mutex::new(None),
-            marks: Mutex::new(Vec::new()),
-            failed_window: Mutex::new(None),
-            started: Instant::now(),
-            wake: Wake::default(),
-            sink: Mutex::new(Some(sink)),
-            events: Box::new(events),
-        });
+        catalog::warm_up();
+        let shared = Arc::new(Shared::new(config, controls, replay, events));
         let video = {
             let shared = shared.clone();
             thread::Builder::new()
@@ -553,7 +663,7 @@ impl Recorder {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("rewind-store".to_owned())
-                .spawn(move || store_loop(&shared, &packets))
+                .spawn(move || store_loop(&shared))
         };
         let threads = [video, audio, store]
             .into_iter()
@@ -596,11 +706,12 @@ impl Recorder {
 
     pub fn set_replay(&self, enabled: bool) {
         trace!(AREA, "replay switched to {enabled}");
+        drop(self.shared.ring());
         self.shared.replay.store(enabled, Ordering::Relaxed);
         if enabled {
             self.shared.requests.lock().keyframe = true;
         } else {
-            self.shared.ring.lock().clear();
+            self.shared.ring().clear();
         }
         self.shared.wake.nudge();
     }
@@ -635,7 +746,7 @@ impl Recorder {
         trace!(
             AREA,
             "saving the replay to {path:?}, buffered {:?}, health {:?}",
-            self.shared.ring.lock().buffered(),
+            self.shared.ring().buffered(),
             self.replay_health()
         );
         let thumbnail = naming::thumbnail_path(&self.shared.config.thumbnails, &path);
@@ -665,7 +776,7 @@ impl Recorder {
     }
 
     pub fn mark(&self) -> bool {
-        let Some(newest) = self.shared.ring.lock().newest() else {
+        let Some(newest) = self.shared.ring().newest() else {
             return false;
         };
         self.shared.marks.lock().push(newest);
@@ -673,7 +784,7 @@ impl Recorder {
     }
 
     pub fn replay_window(&self) -> Option<ReplayWindow> {
-        let (start, end) = self.shared.ring.lock().span()?;
+        let (start, end) = self.shared.ring().span()?;
         let mut marks = self.shared.marks.lock();
         marks.retain(|mark| *mark >= start);
         Some(ReplayWindow {
@@ -694,7 +805,7 @@ impl Recorder {
         trace!(
             AREA,
             "saving replay ranges {ranges:?}, start over {start_over}, buffer span {:?}",
-            self.shared.ring.lock().span()
+            self.shared.ring().span()
         );
         let clips: Vec<_> = ranges
             .into_iter()
@@ -704,7 +815,7 @@ impl Recorder {
             })
             .collect();
         if start_over && !clips.is_empty() {
-            self.shared.start_over(&mut self.shared.ring.lock());
+            self.shared.start_over(&mut self.shared.ring());
         }
         let shared = self.shared.clone();
         let spawned = thread::Builder::new()
@@ -720,6 +831,8 @@ impl Recorder {
     }
 
     pub fn toggle_recording(&self) {
+        self.shared.inbox.set_prompt(true);
+        drop(self.shared.ring());
         let mut recording = self.shared.recording.lock();
         if let Some(active) = recording.take() {
             trace!(
@@ -731,6 +844,7 @@ impl Recorder {
             let thumbnail = naming::thumbnail_path(&self.shared.config.thumbnails, &active.path);
             self.shared.requests.lock().thumbnail = Some(thumbnail);
             self.shared.wake.nudge();
+            self.shared.inbox.set_prompt(false);
             return;
         }
         let path = naming::next_path(&self.shared.config.gallery, Kind::Recording);
@@ -741,25 +855,26 @@ impl Recorder {
         let spawned = thread::Builder::new()
             .name("rewind-record".to_owned())
             .spawn(move || {
-                let thumbnail = naming::thumbnail_path(&shared.config.thumbnails, &writer_path);
-                match record(&shared, &writer_path, &receiver) {
-                    Ok(()) => {
-                        trace!(AREA, "recording written to {writer_path:?}");
-                        shared.emit(RecorderEvent::RecordingSaved {
-                            path: writer_path,
-                            thumbnail,
-                        });
+                let mut saved = Vec::new();
+                let outcome = record(&shared, &writer_path, &receiver, &mut saved);
+                if let Err(error) = outcome {
+                    trace!(AREA, "FAILED recording to {writer_path:?}: {error:?}");
+                    shared.fail(&error);
+                    if !saved.is_empty() {
+                        receiver.iter().for_each(drop);
                     }
-                    Err(error) => {
-                        trace!(AREA, "FAILED recording to {writer_path:?}: {error:?}");
-                        shared.fail(&error);
-                    }
+                }
+                for path in saved {
+                    let thumbnail = naming::thumbnail_path(&shared.config.thumbnails, &path);
+                    trace!(AREA, "recording written to {path:?}");
+                    shared.emit(RecorderEvent::RecordingSaved { path, thumbnail });
                 }
             });
         match spawned {
             Ok(_) => {
                 *recording = Some(Recording {
                     sender,
+                    briefed: false,
                     path,
                     started: Instant::now(),
                 });
@@ -767,7 +882,10 @@ impl Recorder {
                 self.shared.wake.nudge();
                 self.shared.emit(RecorderEvent::RecordingStarted);
             }
-            Err(error) => self.shared.fail(&error.into()),
+            Err(error) => {
+                self.shared.inbox.set_prompt(false);
+                self.shared.fail(&error.into());
+            }
         }
     }
 
@@ -787,9 +905,10 @@ impl Drop for Recorder {
             self.is_recording(),
             self.replay_enabled()
         );
+        drop(self.shared.ring());
         self.shared.recording.lock().take();
         self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.sink.lock().take();
+        self.shared.inbox.close();
         self.shared.wake.nudge();
         for thread in self.threads.drain(..) {
             if thread.join().is_err() {
@@ -822,10 +941,10 @@ fn write_snapshot(shared: &Shared, path: &Path, clip: Option<crate::ring::Clip>)
     let clip = clip
         .ok_or(CaptureError::Empty)
         .traced(AREA, "take frames out of the replay buffer, it is empty")?;
-    let video = shared
-        .video_format
-        .lock()
+    let video = clip
+        .format
         .clone()
+        .or_else(|| shared.video_format.lock().clone())
         .ok_or(CaptureError::NoFormat)
         .traced(
             AREA,
@@ -859,19 +978,65 @@ fn wait_for_formats(shared: &Shared) -> Result<(VideoFormat, Vec<AudioFormat>)> 
     }
 }
 
-fn record(shared: &Shared, path: &Path, packets: &mpsc::Receiver<Packet>) -> Result<()> {
+fn record(
+    shared: &Shared,
+    path: &Path,
+    feed: &mpsc::Receiver<Output>,
+    saved: &mut Vec<PathBuf>,
+) -> Result<()> {
     let _runtime = Runtime::enter().traced(AREA, "enter the COM runtime for a recording")?;
-    let first = loop {
-        let packet = packets.recv().map_err(|_| CaptureError::Empty).traced(
-            AREA,
-            "wait for the first keyframe, the recording ended before it",
-        )?;
-        if packet.track == crate::format::Track::Video && packet.keyframe {
-            break packet;
+    let mut path = path.to_path_buf();
+    let mut format = None;
+    loop {
+        let first = loop {
+            match feed.recv() {
+                Ok(Output::Format(next)) => format = Some(next),
+                Ok(Output::Packet(packet))
+                    if packet.track == crate::format::Track::Video && packet.keyframe =>
+                {
+                    break packet;
+                }
+                Ok(Output::Packet(_)) => {}
+                Err(_) if !saved.is_empty() => return Ok(()),
+                Err(_) => {
+                    return Err(CaptureError::Empty).traced(
+                        AREA,
+                        "wait for the first keyframe, the recording ended before it",
+                    );
+                }
+            }
+        };
+        if let Some(previous) = saved.last() {
+            let next = naming::next_part(previous);
+            if let Some(active) = shared.recording.lock().as_mut()
+                && active.path == *previous
+            {
+                active.path.clone_from(&next);
+            }
+            path = next;
         }
-    };
-    let (video, audio) = wait_for_formats(shared)?;
-    let mut writer = Mp4Writer::create(path, &video, &audio, first.pts)
+        let (published, audio) = wait_for_formats(shared)?;
+        let video = format.take().unwrap_or(published);
+        format = record_part(&path, &video, &audio, first, feed)?;
+        saved.push(path.clone());
+        if format.is_none() {
+            return Ok(());
+        }
+        trace!(
+            AREA,
+            "the video format changed, {path:?} is finished and the recording goes on in a new file"
+        );
+    }
+}
+
+fn record_part(
+    path: &Path,
+    video: &VideoFormat,
+    audio: &[AudioFormat],
+    first: Packet,
+    feed: &mpsc::Receiver<Output>,
+) -> Result<Option<VideoFormat>> {
+    let mut writer = Mp4Writer::create(path, video, audio, first.pts)
         .traced(AREA, "create the recording file")?;
     trace!(
         AREA,
@@ -881,7 +1046,16 @@ fn record(shared: &Shared, path: &Path, packets: &mpsc::Receiver<Packet>) -> Res
         audio.len()
     );
     let mut pending = first;
-    while let Ok(packet) = packets.recv() {
+    let mut changed = None;
+    while let Ok(output) = feed.recv() {
+        let packet = match output {
+            Output::Packet(packet) => packet,
+            Output::Format(format) if format.shares_track_with(video) => continue,
+            Output::Format(format) => {
+                changed = Some(format);
+                break;
+            }
+        };
         if packet.track == crate::format::Track::Video {
             let mut previous = std::mem::replace(&mut pending, packet);
             if pending.pts > previous.pts {
@@ -899,16 +1073,35 @@ fn record(shared: &Shared, path: &Path, packets: &mpsc::Receiver<Packet>) -> Res
     writer
         .write(&pending)
         .traced(AREA, "write the last video packet to the recording")?;
-    writer.finish().traced(AREA, "finalize the recording file")
+    writer
+        .finish()
+        .traced(AREA, "finalize the recording file")?;
+    Ok(changed)
 }
 
-fn store_loop(shared: &Shared, batches: &mpsc::Receiver<Vec<Packet>>) {
-    while let Ok(batch) = batches.recv() {
+fn store_loop(shared: &Shared) {
+    let mut run = Vec::new();
+    let mut idle = true;
+    loop {
+        let open = shared.inbox.wait(idle);
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
-        for packet in batch {
-            shared.store(packet);
+        let (absorbed, batch) = {
+            let mut ring = shared.ring.lock();
+            (shared.absorb(&mut ring, true), ring.batch())
+        };
+        idle = !absorbed && batch.is_none();
+        if let Some(batch) = batch {
+            let written = batch.write(&mut run);
+            drop(batch);
+            let leftover = shared.ring.lock().settle(written);
+            if let Some(leftover) = leftover {
+                leftover.cut();
+            }
+        }
+        if !open {
+            return;
         }
     }
 }
@@ -929,7 +1122,7 @@ fn audio_loop(shared: &Shared) {
             &shared.controls,
             || !shared.stop.load(Ordering::Relaxed) && shared.encoding(),
             |formats| *shared.audio_formats.lock() = formats,
-            |packets| shared.push_all(packets),
+            |packets| shared.inbox.send(Delivery::Packets(packets)),
         );
         if let Err(error) = result {
             trace!(
@@ -1223,8 +1416,12 @@ fn video_session(shared: &Shared, settling: bool) -> Result<()> {
     let source = capture.size();
     let target = fit(source, config.height);
     trace!(AREA, "capture size {source:?}, encoded size {target:?}");
-    let known = shared.video_format.lock().clone();
-    if settling && known.is_some_and(|format| (format.width, format.height) != target) {
+    let resized = shared
+        .video_format
+        .lock()
+        .as_ref()
+        .is_some_and(|format| (format.width, format.height) != target);
+    if settling && resized {
         trace!(
             AREA,
             "the screen mode is still changing, size {target:?} is not kept, waiting for it to settle"
@@ -1246,10 +1443,6 @@ fn video_session(shared: &Shared, settling: bool) -> Result<()> {
     .traced(AREA, "create the video encoder")?;
     shared.failure.lock().take();
     shared.emit(RecorderEvent::Encoder(encoder.name.clone()));
-    let previous = shared.video_format.lock().clone();
-    if previous.is_some_and(|format| (format.width, format.height) != target) {
-        shared.ring.lock().clear();
-    }
 
     let mut pacer = Pacer::new(config.fps).traced(AREA, "create the frame timer")?;
     let mut counters = Counters::new();
@@ -1376,7 +1569,7 @@ fn video_session(shared: &Shared, settling: bool) -> Result<()> {
         capture.release();
         if !(encoding && allowed) {
             encoder
-                .poll(&mut |packet| shared.push(packet))
+                .poll(&mut |output| shared.deliver(output))
                 .traced(AREA, "collect encoder output")?;
             last = None;
             retry = false;
@@ -1391,25 +1584,25 @@ fn video_session(shared: &Shared, settling: bool) -> Result<()> {
         };
         if !fresh_frame && !retry && last_encoded.elapsed() < IDLE_FRAME {
             encoder
-                .poll(&mut |packet| shared.push(packet))
+                .poll(&mut |output| shared.deliver(output))
                 .traced(AREA, "collect encoder output")?;
             counters.publish(shared, true);
             continue;
         }
         encoder
-            .poll(&mut |packet| shared.push(packet))
+            .poll(&mut |output| shared.deliver(output))
             .traced(AREA, "collect encoder output")?;
         let busy_since = Instant::now();
         while !encoder.ready() && busy_since.elapsed() < frame_interval {
             thread::sleep(ENCODER_POLL);
             encoder
-                .poll(&mut |packet| shared.push(packet))
+                .poll(&mut |output| shared.deliver(output))
                 .traced(AREA, "collect encoder output")?;
         }
         let requested = std::mem::take(&mut shared.requests.lock().keyframe);
         let keyframe = force_keyframe || requested || last_key.elapsed() >= KEY_INTERVAL;
         if encoder
-            .encode(frame, pts, keyframe, &mut |packet| shared.push(packet))
+            .encode(frame, pts, keyframe, &mut |output| shared.deliver(output))
             .traced(AREA, "encode a frame")?
         {
             counters.encoded += 1;
@@ -1600,5 +1793,440 @@ mod tests {
             classify(true, LONG, pulse(1, true, 0), None),
             ReplayHealth::Stalled(None)
         );
+    }
+
+    const STEP: i64 = HNS_PER_SECOND / 10;
+
+    fn parameters(width: u32, height: u32) -> Vec<u8> {
+        fn golomb(bits: &mut Vec<bool>, value: u32) {
+            let value = value + 1;
+            let length = 32 - value.leading_zeros();
+            bits.extend(std::iter::repeat_n(false, length as usize - 1));
+            bits.extend((0..length).rev().map(|bit| value >> bit & 1 == 1));
+        }
+        fn unit(header: &[u8], mut bits: Vec<bool>) -> Vec<u8> {
+            bits.push(true);
+            let mut bytes = vec![0, 0, 0, 1];
+            bytes.extend_from_slice(header);
+            bytes.extend(bits.chunks(8).map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |byte, (at, bit)| byte | u8::from(*bit) << (7 - at))
+            }));
+            bytes
+        }
+        let mut sps = Vec::new();
+        for value in [0, 0, 2, 1] {
+            golomb(&mut sps, value);
+        }
+        sps.push(false);
+        golomb(&mut sps, width / 16 - 1);
+        golomb(&mut sps, height / 16 - 1);
+        sps.extend([true, true, false, false]);
+        let mut pps = Vec::new();
+        for value in [0, 0] {
+            golomb(&mut pps, value);
+        }
+        pps.extend([false, false]);
+        for value in [0, 0, 0] {
+            golomb(&mut pps, value);
+        }
+        pps.extend([false, false, false]);
+        for value in [0, 0, 0] {
+            golomb(&mut pps, value);
+        }
+        pps.extend([false, false, false]);
+        let mut header = unit(&[0x67, 66, 0xC0, 31], sps);
+        header.extend(unit(&[0x68], pps));
+        header
+    }
+
+    fn video_format(width: u32, height: u32) -> VideoFormat {
+        VideoFormat {
+            codec: VideoCodec::H264,
+            width,
+            height,
+            fps: 10,
+            bitrate: 1_000_000,
+            sequence_header: parameters(width, height),
+        }
+    }
+
+    fn picture(index: i64, keyframe: bool) -> Packet {
+        Packet {
+            track: crate::format::Track::Video,
+            pts: index * STEP,
+            duration: STEP,
+            keyframe,
+            data: Arc::from(vec![
+                0,
+                0,
+                0,
+                1,
+                if keyframe { 0x65 } else { 0x41 },
+                0x88,
+                0x84,
+            ]),
+        }
+    }
+
+    fn pictures(range: std::ops::Range<i64>) -> Delivery {
+        let start = range.start;
+        Delivery::Packets(range.map(|index| picture(index, index == start)).collect())
+    }
+
+    fn bench(root: &Path, replay: bool) -> Arc<Shared> {
+        let config = RecorderConfig {
+            codec: VideoCodec::H264,
+            fps: 10,
+            bitrate: 1_000_000,
+            height: None,
+            replay: Duration::from_secs(60),
+            audio: AudioLayout::Single,
+            microphone: None,
+            capture_desktop: true,
+            window_only: false,
+            screen: None,
+            gallery: root.join("gallery"),
+            thumbnails: root.join("thumbnails"),
+            temp: root.join("temp"),
+        };
+        let controls = Arc::new(AudioControls::new(1.0, 1.0, || true));
+        Arc::new(Shared::new(config, controls, replay, |_| {}))
+    }
+
+    fn recorded(
+        shared: &Arc<Shared>,
+        first: &Path,
+        feed: impl FnOnce(&mpsc::Sender<Output>),
+    ) -> (Vec<PathBuf>, Result<()>, PathBuf) {
+        let (sender, receiver) = mpsc::channel();
+        *shared.recording.lock() = Some(Recording {
+            sender: sender.clone(),
+            briefed: false,
+            path: first.to_path_buf(),
+            started: Instant::now(),
+        });
+        let worker = {
+            let (shared, first) = (shared.clone(), first.to_path_buf());
+            thread::spawn(move || {
+                let mut saved = Vec::new();
+                let outcome = record(&shared, &first, &receiver, &mut saved);
+                (saved, outcome)
+            })
+        };
+        feed(&sender);
+        drop(sender);
+        let active = loop {
+            thread::sleep(Duration::from_millis(50));
+            let mut recording = shared.recording.lock();
+            let settled = worker.is_finished()
+                || recording
+                    .as_ref()
+                    .is_some_and(|active| active.path != first);
+            if settled || recording.as_ref().unwrap().started.elapsed() > LONG_ENOUGH {
+                break recording.take().unwrap().path;
+            }
+        };
+        let (saved, outcome) = worker.join().unwrap();
+        (saved, outcome, active)
+    }
+
+    const LONG_ENOUGH: Duration = Duration::from_secs(2);
+
+    fn look(path: &Path) -> (u32, u32, Duration) {
+        let _runtime = rewind_media::Runtime::enter().unwrap();
+        let info = rewind_media::probe(path).unwrap();
+        (info.width, info.height, info.duration)
+    }
+
+    fn send(sender: &mpsc::Sender<Output>, delivery: Delivery) {
+        match delivery {
+            Delivery::Format(format) => sender.send(Output::Format(format)).unwrap(),
+            Delivery::Packets(packets) => packets
+                .into_iter()
+                .for_each(|packet| sender.send(Output::Packet(packet)).unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_new_frame_size_continues_the_recording_in_a_second_file() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), false);
+        *shared.video_format.lock() = Some(video_format(1280, 720));
+        let first = root.path().join("Peak").join("Peak 1.mp4");
+        let (saved, outcome, active) = recorded(&shared, &first, |sender| {
+            send(sender, Delivery::Format(video_format(1280, 720)));
+            send(sender, pictures(0..20));
+            send(sender, Delivery::Format(video_format(1280, 720)));
+            send(sender, pictures(20..30));
+            send(sender, Delivery::Format(video_format(640, 480)));
+            send(sender, Delivery::Packets(vec![picture(35, false)]));
+            send(sender, pictures(40..60));
+        });
+        outcome.unwrap();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!(saved[0], first);
+        assert_eq!(saved[1].parent(), first.parent());
+        assert_eq!(active, saved[1]);
+        assert_eq!(look(&saved[0]), (1280, 720, Duration::from_secs(3)));
+        assert_eq!(look(&saved[1]), (640, 480, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_recording_that_ends_right_after_a_size_change_keeps_its_finished_file() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), false);
+        *shared.video_format.lock() = Some(video_format(1280, 720));
+        let first = root.path().join("Peak").join("Peak 1.mp4");
+        let (saved, outcome, active) = recorded(&shared, &first, |sender| {
+            send(sender, Delivery::Format(video_format(1280, 720)));
+            send(sender, pictures(0..10));
+            send(sender, Delivery::Format(video_format(640, 480)));
+        });
+        outcome.unwrap();
+        assert_eq!(saved, std::slice::from_ref(&first));
+        assert_eq!(active, first);
+        assert_eq!(
+            std::fs::read_dir(first.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_recording_without_a_size_change_is_the_file_a_plain_writer_makes() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), false);
+        let format = video_format(1280, 720);
+        *shared.video_format.lock() = Some(format.clone());
+        let first = root.path().join("Peak").join("Peak 1.mp4");
+        let (saved, outcome, _) = recorded(&shared, &first, |sender| {
+            send(sender, Delivery::Format(format.clone()));
+            send(sender, pictures(5..25));
+        });
+        outcome.unwrap();
+        assert_eq!(saved, std::slice::from_ref(&first));
+        let plain = root.path().join("plain.mp4");
+        let _runtime = Runtime::enter().unwrap();
+        let mut writer = Mp4Writer::create(&plain, &format, &[], 5 * STEP).unwrap();
+        for index in 5..25 {
+            writer.write(&picture(index, index == 5)).unwrap();
+        }
+        writer.finish().unwrap();
+        let media = |path: &Path| {
+            let bytes = std::fs::read(path).unwrap();
+            let at = bytes.windows(4).position(|name| name == b"mdat").unwrap();
+            let length = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap()) as usize;
+            (
+                bytes.len(),
+                bytes[at - 4..(at - 4 + length).min(bytes.len())].to_vec(),
+            )
+        };
+        assert_eq!(media(&first), media(&plain));
+        assert_eq!(look(&first), look(&plain));
+    }
+
+    #[test]
+    fn packets_queued_before_a_size_change_never_reach_the_new_buffer() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), true);
+        shared.inbox.send(Delivery::Format(video_format(1280, 720)));
+        shared.inbox.send(pictures(0..10));
+        shared.inbox.send(pictures(10..20));
+        shared.inbox.send(Delivery::Format(video_format(640, 480)));
+        shared.inbox.send(pictures(30..35));
+        shared.inbox.close();
+        store_loop(&shared);
+        let clip = shared.ring.lock().snapshot(LONG).unwrap();
+        assert_eq!(clip.start, 30 * STEP);
+        assert_eq!(clip.video.len(), 5);
+        assert_eq!(clip.format, Some(video_format(640, 480)));
+    }
+
+    #[test]
+    fn a_request_sees_packets_that_no_thread_has_stored_yet() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), true);
+        shared.inbox.send(Delivery::Format(video_format(640, 480)));
+        shared.inbox.send(pictures(0..10));
+        let clip = shared.take(|ring| ring.snapshot(LONG), true).unwrap();
+        assert_eq!(clip.video.len(), 10);
+        assert!(shared.ring().span().is_none());
+        shared.inbox.send(pictures(10..15));
+        shared.inbox.close();
+        store_loop(&shared);
+        let clip = shared.ring().snapshot(LONG).unwrap();
+        assert_eq!((clip.start, clip.video.len()), (10 * STEP, 5));
+    }
+
+    #[test]
+    fn a_busy_store_thread_never_loses_or_reorders_a_packet() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), true);
+        let store = {
+            let shared = shared.clone();
+            thread::spawn(move || store_loop(&shared))
+        };
+        shared.inbox.send(Delivery::Format(video_format(640, 480)));
+        let body = |index: i64| vec![index as u8; 100 + index as usize * 7 % 900];
+        let mut start = 0;
+        for index in 0..3_000i64 {
+            let packet = Packet {
+                data: Arc::from(body(index)),
+                ..picture(index, index % 10 == 0)
+            };
+            shared.inbox.send(Delivery::Packets(vec![packet]));
+            if index % 97 == 0 {
+                thread::sleep(Duration::from_millis(3));
+            }
+            if index % 61 == 60 {
+                let over = index % 10 == 9;
+                let clip = shared.take(|ring| ring.snapshot(LONG), over).unwrap();
+                let newest = clip.video.last().unwrap().pts;
+                assert_eq!(newest, index * STEP);
+                assert!(clip.start >= start);
+                for (frame, at) in clip.video.iter().zip(clip.start / STEP..) {
+                    assert_eq!(frame.pts, at * STEP);
+                    let mut data = vec![0; frame.size()];
+                    clip.fill(frame, &mut data).unwrap();
+                    assert_eq!(data, body(at));
+                }
+                if over {
+                    start = (index + 1) * STEP;
+                }
+            }
+        }
+        shared.inbox.close();
+        store.join().unwrap();
+        assert_eq!(shared.ring().newest(), Some(2_999 * STEP));
+    }
+
+    #[test]
+    fn a_recording_gets_each_packet_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), true);
+        let store = {
+            let shared = shared.clone();
+            thread::spawn(move || store_loop(&shared))
+        };
+        let (sender, receiver) = mpsc::channel();
+        *shared.recording.lock() = Some(Recording {
+            sender,
+            briefed: true,
+            path: PathBuf::new(),
+            started: Instant::now(),
+        });
+        shared.inbox.set_prompt(true);
+        let began = Instant::now();
+        for index in 0..100 {
+            shared.inbox.send(pictures(index..index + 1));
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert!(began.elapsed() < BATCH_DELAY * 50, "{:?}", began.elapsed());
+        shared.inbox.close();
+        store.join().unwrap();
+    }
+
+    #[test]
+    fn a_recording_started_mid_stream_learns_the_format_before_its_first_packet() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), false);
+        let (sender, receiver) = mpsc::channel();
+        *shared.recording.lock() = Some(Recording {
+            sender,
+            briefed: false,
+            path: PathBuf::new(),
+            started: Instant::now(),
+        });
+        let format = video_format(640, 480);
+        shared.ring.lock().adopt(format.clone());
+        shared.inbox.send(pictures(0..2));
+        drop(shared.ring());
+        shared.recording.lock().take();
+        let seen: Vec<_> = receiver
+            .iter()
+            .map(|output| matches!(output, Output::Format(known) if known == format))
+            .collect();
+        assert_eq!(seen, [true, false, false]);
+    }
+
+    #[test]
+    #[ignore = "needs a gpu encoder"]
+    fn both_parts_of_a_resized_recording_play() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+        let _runtime = Runtime::enter().unwrap();
+        let gpu = Gpu::open(None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), true);
+        let store = {
+            let shared = shared.clone();
+            thread::spawn(move || store_loop(&shared))
+        };
+        let first = root.path().join("Peak").join("Peak 1.mp4");
+        let (saved, outcome, _) = recorded(&shared, &first, |_| {
+            let mut pts = 0;
+            for size in [(1920, 1080), (1280, 720)] {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: size.0,
+                    Height: size.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                };
+                let mut texture = None;
+                unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.unwrap();
+                let texture = texture.unwrap();
+                let mut encoder =
+                    Encoder::new(&gpu.device, gpu.luid, VideoCodec::H264, size, 30, 4_000_000)
+                        .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut encoded = 0;
+                while encoded < 60 || !encoder.settled() {
+                    assert!(Instant::now() < deadline);
+                    encoder.poll(&mut |output| shared.deliver(output)).unwrap();
+                    if encoded < 60
+                        && encoder
+                            .encode(&texture, pts, encoded == 0, &mut |output| {
+                                shared.deliver(output);
+                            })
+                            .unwrap()
+                    {
+                        encoded += 1;
+                        pts += HNS_PER_SECOND / 30;
+                    }
+                    *shared.video_format.lock() = encoder.format();
+                    thread::sleep(ENCODER_POLL);
+                }
+            }
+            shared.inbox.close();
+        });
+        store.join().unwrap();
+        outcome.unwrap();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        let _media = rewind_media::Runtime::enter().unwrap();
+        for (path, size) in saved.iter().zip([(1920, 1080), (1280, 720)]) {
+            let info = rewind_media::probe(path).unwrap();
+            assert_eq!((info.width, info.height), size);
+            assert!(info.duration.abs_diff(Duration::from_secs(2)) < Duration::from_millis(200));
+            let moments = [Duration::ZERO, Duration::from_millis(1800)];
+            let frames = rewind_media::frames_at(path, &moments, None).unwrap();
+            assert_eq!(frames.len(), 2);
+        }
+        let clip = shared.ring.lock().snapshot(LONG).unwrap();
+        assert_eq!(clip.video.len(), 60);
+        let replay = root.path().join("replay.mp4");
+        write_snapshot(&shared, &replay, Some(clip)).unwrap();
+        assert_eq!(rewind_media::probe(&replay).unwrap().width, 1280);
     }
 }

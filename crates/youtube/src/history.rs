@@ -144,11 +144,7 @@ impl History {
     }
 
     pub fn load_in(directory: &Path, zone: Zone) -> Self {
-        let path = directory.join(HISTORY_FILE);
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        let mut history: Self = serde_json::from_str(&text).unwrap_or_default();
+        let mut history: Self = crate::store::load(&directory.join(HISTORY_FILE));
         history.upgrade_format(zone);
         history.sort();
         history
@@ -168,10 +164,7 @@ impl History {
     }
 
     pub fn save(&self, directory: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(directory)?;
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        std::fs::write(directory.join(HISTORY_FILE), text)
+        crate::store::save(&directory.join(HISTORY_FILE), self)
     }
 
     fn sort(&mut self) {

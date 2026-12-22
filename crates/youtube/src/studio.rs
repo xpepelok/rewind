@@ -26,6 +26,7 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(45);
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(6 * 3_600);
 const TICK: Duration = Duration::from_millis(500);
 const TRANSFER_TICK: Duration = Duration::from_secs(2);
+const MISREADS_TOLERATED: u32 = 3;
 const TIDY_INTERVAL: Duration = Duration::from_secs(60);
 
 pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -395,19 +396,20 @@ fn open_items() -> String {
     )
 }
 
+fn open_dropdown(connection: &mut Connection, page: &Page, trigger: &str, beyond: usize) -> bool {
+    click_if_present(connection, page, trigger)
+        && page
+            .wait_until(
+                connection,
+                &format!("(() => {}.length > {beyond})()", open_items()),
+                STEP_TIMEOUT,
+                "dropdown",
+            )
+            .is_ok()
+}
+
 fn pick_option(connection: &mut Connection, page: &Page, trigger: &str, index: usize) -> bool {
-    if !click_if_present(connection, page, trigger) {
-        return false;
-    }
-    if page
-        .wait_until(
-            connection,
-            &format!("(() => {}.length > {index})()", open_items()),
-            STEP_TIMEOUT,
-            "dropdown",
-        )
-        .is_err()
-    {
+    if !open_dropdown(connection, page, trigger, index) {
         return false;
     }
     page.eval_bool(
@@ -422,18 +424,7 @@ fn pick_option(connection: &mut Connection, page: &Page, trigger: &str, index: u
 }
 
 fn pick_last_option(connection: &mut Connection, page: &Page, trigger: &str) -> bool {
-    if !click_if_present(connection, page, trigger) {
-        return false;
-    }
-    if page
-        .wait_until(
-            connection,
-            &format!("(() => {}.length > 0)()", open_items()),
-            STEP_TIMEOUT,
-            "dropdown",
-        )
-        .is_err()
-    {
+    if !open_dropdown(connection, page, trigger, 0) {
         return false;
     }
     page.eval_bool(
@@ -448,18 +439,7 @@ fn pick_last_option(connection: &mut Connection, page: &Page, trigger: &str) -> 
 }
 
 fn pick_by_text(connection: &mut Connection, page: &Page, trigger: &str, text: &str) -> bool {
-    if !click_if_present(connection, page, trigger) {
-        return false;
-    }
-    if page
-        .wait_until(
-            connection,
-            &format!("(() => {}.length > 0)()", open_items()),
-            STEP_TIMEOUT,
-            "dropdown",
-        )
-        .is_err()
-    {
+    if !open_dropdown(connection, page, trigger, 0) {
         return false;
     }
     let wanted = crate::publish::normalise_label(text);
@@ -851,13 +831,23 @@ fn watch_transfer(
     let mut last = (Stage::Uploading, u32::MAX);
     let mut tidied: Option<std::time::Instant> = None;
     let script = transfer_script();
+    let mut misreads = Misreads::default();
     loop {
         if tidied.is_none_or(|at| at.elapsed() >= TIDY_INTERVAL) {
             let _ = page.collect_garbage(connection);
             crate::chrome::trim_memory();
             tidied = Some(std::time::Instant::now());
         }
-        let reading = TransferReading::of(&page.eval(connection, &script)?);
+        let reading = match page.eval(connection, &script) {
+            Ok(answer) => {
+                misreads = Misreads::default();
+                TransferReading::of(&answer)
+            }
+            Err(failure) => {
+                misreads.tolerate(failure, connection.is_alive())?;
+                TransferReading::default()
+            }
+        };
 
         if let Some(failure) = reading.failure() {
             return Err(failure);
@@ -906,7 +896,7 @@ fn finish(
         return Err(Failure::PageChanged(css::DONE.to_string()));
     }
     std::thread::sleep(SETTLE);
-    wait_until_published(connection, page)
+    wait_until_published(connection, page).map_err(Failure::after_done)
 }
 
 fn walk_to_last_step(
@@ -1280,6 +1270,24 @@ fn transfer_script() -> String {
     )
 }
 
+#[derive(Default)]
+struct Misreads {
+    count: u32,
+    first: Option<Failure>,
+}
+
+impl Misreads {
+    fn tolerate(&mut self, failure: Failure, alive: bool) -> Result<(), Failure> {
+        self.count += 1;
+        let first = self.first.get_or_insert(failure);
+        if alive && self.count <= MISREADS_TOLERATED {
+            Ok(())
+        } else {
+            Err(first.clone())
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TransferReading {
     label: String,
@@ -1433,6 +1441,39 @@ mod tests {
                 (Stage::Uploading, 12),
                 "{answer}"
             );
+        }
+    }
+
+    #[test]
+    fn a_few_failed_reads_in_a_row_are_forgiven_and_the_first_one_is_reported() {
+        let first = Failure::Timeout("Runtime.evaluate".to_string());
+        let later = Failure::Protocol("script threw".to_string());
+        let mut misreads = Misreads::default();
+        assert_eq!(misreads.tolerate(first.clone(), true), Ok(()));
+        for _ in 1..MISREADS_TOLERATED {
+            assert_eq!(misreads.tolerate(later.clone(), true), Ok(()));
+        }
+        assert_eq!(misreads.tolerate(later.clone(), true), Err(first.clone()));
+
+        let mut fresh = Misreads::default();
+        assert_eq!(fresh.tolerate(later.clone(), true), Ok(()));
+        assert_eq!(
+            fresh.tolerate(first, false),
+            Err(later.clone()),
+            "a dead socket ends it at once"
+        );
+        assert_eq!(
+            Misreads::default().tolerate(later.clone(), false),
+            Err(later)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_stage_and_percentage_already_shown() {
+        let nothing = TransferReading::default();
+        assert_eq!(nothing.failure(), None);
+        for last in [(Stage::Uploading, 41), (Stage::Uploading, u32::MAX)] {
+            assert_eq!(nothing.progress(last), last);
         }
     }
 

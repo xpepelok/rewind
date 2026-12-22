@@ -21,6 +21,17 @@ pub const fn retention(host: ShareHost) -> Option<&'static str> {
     }
 }
 
+fn push_fields(body: &mut Vec<u8>, fields: &[(&str, String)]) {
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+}
+
 pub fn multipart(
     fields: &[(&str, String)],
     file_field: &str,
@@ -38,14 +49,7 @@ pub fn multipart(
         })
         .collect();
     let mut body = Vec::with_capacity(bytes.len() + 1024);
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
+    push_fields(&mut body, fields);
     body.extend_from_slice(
         format!(
             "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{safe_name}\"\r\nContent-Type: {}\r\n\r\n",
@@ -210,7 +214,7 @@ pub fn upload(
         ShareHost::ImgBb => {
             let session = Session::new(BROWSER_AGENT)?;
             let page = session.get("imgbb.com", "/")?;
-            let token = imgbb_token(&page.body).ok_or_else(|| {
+            let token = imgbb_token(&page.text()).ok_or_else(|| {
                 "ImgBB изменил сайт — загрузка через него сейчас не работает".to_owned()
             })?;
             let body = multipart(
@@ -235,7 +239,7 @@ pub fn upload(
             )?
         }
     };
-    parse(host, response.status, &response.body)
+    parse(host, response.status, &response.text())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,14 +258,7 @@ pub const fn album_host(host: ShareHost) -> ShareHost {
 
 fn fields_only(fields: &[(&str, String)]) -> Vec<u8> {
     let mut body = Vec::with_capacity(512);
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
+    push_fields(&mut body, fields);
     body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
     body
 }
@@ -302,7 +299,7 @@ pub fn upload_album(
                 &fields_only(&[("gallery_name", title.to_owned())]),
                 &|_| {},
             )?;
-            let (hash, upload_hash, link) = parse_gallery(&created.body)
+            let (hash, upload_hash, link) = parse_gallery(&created.text())
                 .filter(|_| SUCCESS.contains(&created.status))
                 .ok_or_else(|| failure(host, created.status, None))?;
             let mut items = Vec::with_capacity(count);
@@ -325,7 +322,7 @@ pub fn upload_album(
                     &body,
                     &|value| progress(share_of(index, count, value)),
                 )?;
-                items.push(parse(host, response.status, &response.body)?);
+                items.push(parse(host, response.status, &response.text())?);
             }
             let finished = session.post(
                 "api.pixhost.to",
@@ -362,7 +359,7 @@ pub fn upload_album(
                 ]),
                 &|_| {},
             )?;
-            let link = plain_link(ShareHost::Catbox, response.status, &response.body)?.link;
+            let link = plain_link(ShareHost::Catbox, response.status, &response.text())?.link;
             Ok(Album {
                 host: ShareHost::Catbox,
                 link,

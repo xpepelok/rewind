@@ -5,10 +5,11 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 use windows::core::BOOL;
 
@@ -123,6 +124,48 @@ unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
         search.found.push(visible);
     }
     true.into()
+}
+
+struct Largest {
+    process: u32,
+    found: Option<(i64, HWND)>,
+}
+
+unsafe extern "system" fn measure(window: HWND, data: LPARAM) -> BOOL {
+    let largest = unsafe { &mut *(data.0 as *mut Largest) };
+    let mut process = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    if process != largest.process
+        || !unsafe { IsWindowVisible(window) }.as_bool()
+        || unsafe { IsIconic(window) }.as_bool()
+    {
+        return true.into();
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
+        let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
+        if area > largest.found.map_or(0, |(area, _)| area) {
+            largest.found = Some((area, window));
+        }
+    }
+    true.into()
+}
+
+pub fn monitor_of(process: u32) -> Option<RECT> {
+    let mut largest = Largest {
+        process,
+        found: None,
+    };
+    let _ = unsafe { EnumWindows(Some(measure), LPARAM(&mut largest as *mut Largest as isize)) };
+    let (_, window) = largest.found?;
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info.rcMonitor)
 }
 
 fn cursor_monitor() -> Option<RECT> {

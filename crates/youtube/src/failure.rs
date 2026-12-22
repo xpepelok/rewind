@@ -32,9 +32,22 @@ pub enum Failure {
     Forbidden(String),
 
     OAuth(String),
+
+    Unconfirmed(Box<Failure>),
 }
 
+const CHECK_STUDIO: &str =
+    "the video may already be on the channel, check YouTube Studio before retrying";
+
 impl Failure {
+    pub fn after_done(self) -> Self {
+        if self.is_retryable() {
+            Self::Unconfirmed(Box::new(self))
+        } else {
+            self
+        }
+    }
+
     pub fn is_auth(&self) -> bool {
         matches!(
             self,
@@ -76,6 +89,7 @@ impl Failure {
             Self::Network(_) => "youtube.error.network",
             Self::Forbidden(_) => "youtube.error.forbidden",
             Self::OAuth(_) => "youtube.error.oauth",
+            Self::Unconfirmed(cause) => cause.message_key(),
         }
     }
 
@@ -91,6 +105,10 @@ impl Failure {
             | Self::Network(message)
             | Self::Forbidden(message)
             | Self::OAuth(message) => message.clone(),
+            Self::Unconfirmed(cause) => match cause.detail() {
+                detail if detail.is_empty() => CHECK_STUDIO.to_string(),
+                detail => format!("{detail} ({CHECK_STUDIO})"),
+            },
             Self::NoBrowser
             | Self::SignInAbandoned
             | Self::NoChannel
@@ -200,6 +218,26 @@ mod tests {
             !failure.is_retryable(),
             "the fix is to open the window again, not to repeat this"
         );
+    }
+
+    #[test]
+    fn a_loss_of_contact_after_done_is_not_offered_as_a_plain_retry() {
+        for lost in [
+            Failure::Timeout("publish".to_string()),
+            Failure::Protocol("connection reset".to_string()),
+        ] {
+            let key = lost.message_key();
+            let detail = lost.detail();
+            let failure = lost.after_done();
+            assert_eq!(failure.message_key(), key, "the interface knows this key");
+            assert!(failure.detail().starts_with(&detail));
+            assert!(failure.detail().contains(CHECK_STUDIO));
+            let note = failure.note();
+            assert!(!note.retryable && !note.auth && !note.cancelled);
+            assert!(!note.worth_retrying());
+        }
+        let refused = Failure::Rejected("duplicate video".to_string());
+        assert_eq!(refused.clone().after_done(), refused);
     }
 
     #[test]

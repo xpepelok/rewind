@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,6 +25,7 @@ enum Event {
 pub struct Camera {
     sender: mpsc::Sender<Event>,
     shared: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -32,8 +34,8 @@ struct Link {
     bus: Bus,
 }
 
-fn connect(plugins: &Path, sender: &mpsc::Sender<Event>) -> Option<Link> {
-    let host = Host::start(plugins.to_path_buf()).ok()?;
+fn connect(plugins: &Path, sender: &mpsc::Sender<Event>, stop: &AtomicBool) -> Option<Link> {
+    let host = Host::start_unless(plugins, stop).ok()?;
     let sender = sender.clone();
     let bus = Bus::join(Address::new(CONTROL.0, CONTROL.1), move |message| {
         let _ = sender.send(Event::Bus(message));
@@ -68,6 +70,7 @@ fn settle(batch: impl IntoIterator<Item = Event>) -> Vec<Event> {
 
 struct Worker {
     plugins: PathBuf,
+    stop: Arc<AtomicBool>,
     sender: mpsc::Sender<Event>,
     shared: Arc<Mutex<State>>,
     changed: Box<dyn Fn() + Send>,
@@ -119,7 +122,7 @@ impl Worker {
             self.machine.seen(false, 0);
         }
         if self.link.is_none() && Instant::now() >= self.retry_at {
-            self.link = connect(&self.plugins, &self.sender);
+            self.link = connect(&self.plugins, &self.sender, &self.stop);
             self.retry_at = Instant::now() + RETRY;
         }
         let state = self.machine.state();
@@ -182,8 +185,10 @@ impl Camera {
     pub fn start(plugins: PathBuf, changed: impl Fn() + Send + 'static) -> Self {
         let (sender, events) = mpsc::channel();
         let shared = Arc::new(Mutex::new(State::default()));
+        let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             plugins,
+            stop: stop.clone(),
             sender: sender.clone(),
             shared: shared.clone(),
             changed: Box::new(changed),
@@ -199,6 +204,7 @@ impl Camera {
         Self {
             sender,
             shared,
+            stop,
             worker,
         }
     }
@@ -217,6 +223,7 @@ impl Camera {
 
 impl Drop for Camera {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         let _ = self.sender.send(Event::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::{catalog, foreground};
 
 const DESKTOP: &str = "Desktop";
+const STAMP_STEP: Duration = Duration::from_millis(10);
 const FORBIDDEN: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 const GENERIC_DIRS: [&str; 10] = [
     "bin", "binaries", "win64", "win32", "x64", "x86", "retail", "shipping", "release", "game",
@@ -113,6 +115,24 @@ pub fn next_path(gallery: &Path, kind: Kind) -> PathBuf {
         .join(format!("{application} {}{}", stamp(), kind.suffix()))
 }
 
+pub fn next_part(previous: &Path) -> PathBuf {
+    let folder = previous.parent().unwrap_or(Path::new(""));
+    let application = folder
+        .file_name()
+        .map_or_else(|| DESKTOP.into(), |name| name.to_string_lossy());
+    loop {
+        let path = folder.join(format!(
+            "{application} {}{}",
+            stamp(),
+            Kind::Recording.suffix()
+        ));
+        if path != previous && !path.exists() {
+            return path;
+        }
+        std::thread::sleep(STAMP_STEP);
+    }
+}
+
 pub fn thumbnail_path(thumbnails: &Path, clip: &Path) -> PathBuf {
     let stem = clip
         .file_name()
@@ -130,6 +150,26 @@ mod tests {
         assert_eq!(sanitize("a:b*c"), "a_b_c");
         assert_eq!(sanitize("   "), "Desktop");
         assert_eq!(sanitize("game."), "game");
+    }
+
+    #[test]
+    fn the_next_part_stays_in_the_folder_and_never_takes_a_used_name() {
+        let gallery = tempfile::tempdir().unwrap();
+        let folder = gallery.path().join("Peak");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut previous = folder.join("Peak 2026.01.02 - 03.04.05.06.mp4");
+        std::fs::write(&previous, b"").unwrap();
+        for _ in 0..5 {
+            let next = next_part(&previous);
+            assert!(!next.exists());
+            assert_eq!(next.parent(), Some(folder.as_path()));
+            let name = next.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with("Peak 2") && name.ends_with(".mp4"));
+            assert!(!name.ends_with(".DVR.mp4"));
+            assert_eq!(name.len(), "Peak 2026.01.02 - 03.04.05.06.mp4".len());
+            std::fs::write(&next, b"").unwrap();
+            previous = next;
+        }
     }
 
     #[test]

@@ -54,6 +54,8 @@ pub enum Error {
     Name,
     #[error("канал NVIDIA не принял сообщение")]
     Rejected,
+    #[error("подключение к каналу NVIDIA отменено")]
+    Stopped,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -168,6 +168,15 @@ type Catch = Arc<dyn Fn(Hotkey) + Send + Sync>;
 
 static CATCH: Mutex<Option<Catch>> = Mutex::new(None);
 
+fn forget(slot: &mut Option<Catch>, catch: &Catch) {
+    if slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, catch))
+    {
+        *slot = None;
+    }
+}
+
 pub const fn invisible_to_windows(key: u32) -> bool {
     matches!(key, VK_SNAPSHOT | VK_SCROLL)
 }
@@ -199,6 +208,7 @@ unsafe extern "system" fn catch_key(code: i32, wparam: WPARAM, lparam: LPARAM) -
 }
 
 pub struct KeyCatcher {
+    catch: Catch,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
@@ -208,7 +218,8 @@ impl KeyCatcher {
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
         };
-        *CATCH.lock() = Some(Arc::new(on_key));
+        let catch: Catch = Arc::new(on_key);
+        *CATCH.lock() = Some(catch.clone());
         let (ready, thread_id) = mpsc::channel();
         let thread = thread::Builder::new()
             .name(CATCHER_NAME.to_owned())
@@ -226,6 +237,7 @@ impl KeyCatcher {
             })?;
         let thread_id = thread_id.recv().map_err(|_| HotkeyError::NotReady)?;
         Ok(Self {
+            catch,
             thread_id,
             thread: Some(thread),
         })
@@ -238,7 +250,7 @@ impl Drop for KeyCatcher {
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
         }
-        CATCH.lock().take();
+        forget(&mut CATCH.lock(), &self.catch);
     }
 }
 
@@ -252,6 +264,17 @@ mod catcher_tests {
         assert!(invisible_to_windows(0x91));
         assert!(!invisible_to_windows(0x41));
         assert!(!invisible_to_windows(0x79));
+    }
+
+    #[test]
+    fn a_replaced_catcher_does_not_silence_the_one_that_took_over() {
+        let first: Catch = Arc::new(|_| {});
+        let second: Catch = Arc::new(|_| {});
+        let mut slot = Some(second.clone());
+        forget(&mut slot, &first);
+        assert!(slot.is_some());
+        forget(&mut slot, &second);
+        assert!(slot.is_none());
     }
 }
 

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
 
@@ -21,13 +22,15 @@ use windows::core::{GUID, HSTRING};
 use rewind_trace::{Traced, trace};
 
 use crate::edit::{Edit, PixelRect, Stroke};
-use crate::effects::{Coverage, Image, Plane, blur, paint_mask, scale_into, stroke_mask};
+use crate::effects::{
+    Coverage, Image, Plane, blur, paint_mask, rows_parallel, scale_into, stroke_mask,
+};
 use crate::error::{MediaError, Result};
 use crate::mixdown::{CHANNELS, mixdown, resample, separate, to_stereo};
 use crate::probe::tracks;
 use crate::span::Span;
 use crate::stretch::stretch;
-use crate::trim::{replace, temp_path, trim};
+use crate::trim::{discard_on_failure, replace, temp_path, trim};
 
 const HNS: i64 = 10_000_000;
 const RATE: u32 = 48_000;
@@ -85,6 +88,20 @@ pub fn audio_tracks(path: &Path) -> Result<usize> {
     Ok(streams_of(&reader(path)?, MFMediaType_Audio).len())
 }
 
+fn first_frame_from(frames: usize, time: i64, rate: u32, target: i64) -> usize {
+    let frame_at = |index: usize| time + index as i64 * HNS / i64::from(rate);
+    let (mut low, mut high) = (0, frames);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if frame_at(middle) < target {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
 fn read_track(path: &Path, stream: u32, span: Span) -> Result<Vec<f32>> {
     let reader = reader(path)?;
     select_only(&reader, stream)?;
@@ -126,13 +143,8 @@ fn read_track(path: &Path, stream: u32, span: Span) -> Result<Vec<f32>> {
         unsafe { buffer.Lock(&mut data, None, Some(&mut length)) }?;
         let values = unsafe { std::slice::from_raw_parts(data as *const f32, length as usize / 4) };
         let frames = values.len() / channels;
-        let frame_at = |index: usize| time + index as i64 * HNS / i64::from(rate);
-        let first = (0..frames)
-            .find(|index| frame_at(*index) >= start)
-            .unwrap_or(frames);
-        let last = (first..frames)
-            .find(|index| frame_at(*index) >= end)
-            .unwrap_or(frames);
+        let first = first_frame_from(frames, time, rate, start);
+        let last = first_frame_from(frames, time, rate, end).max(first);
         samples.extend_from_slice(&values[first * channels..last * channels]);
         unsafe { buffer.Unlock() }?;
     }
@@ -257,6 +269,7 @@ fn open_output(
     fps: (u32, u32),
     audio_tracks: usize,
     wanted_bitrate: Option<u32>,
+    started: &Cell<bool>,
 ) -> Result<Output> {
     let mut attributes: Option<IMFAttributes> = None;
     unsafe { MFCreateAttributes(&mut attributes, 3) }?;
@@ -269,6 +282,7 @@ fn open_output(
     let writer = unsafe {
         MFCreateSinkWriterFromURL(&HSTRING::from(destination.as_os_str()), None, &attributes)
     }?;
+    started.set(true);
     let encoded = video_type(&MFVideoFormat_H264, size, fps)?;
     unsafe {
         encoded.SetUINT32(
@@ -299,31 +313,6 @@ fn open_output(
     })
 }
 
-fn write_bytes(
-    writer: &IMFSinkWriter,
-    stream: u32,
-    bytes: &[u8],
-    time: i64,
-    duration: i64,
-) -> Result<()> {
-    let buffer = unsafe { MFCreateMemoryBuffer(bytes.len() as u32) }?;
-    let mut data = std::ptr::null_mut();
-    unsafe { buffer.Lock(&mut data, None, None) }?;
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
-    unsafe {
-        buffer.Unlock()?;
-        buffer.SetCurrentLength(bytes.len() as u32)?;
-    }
-    let sample = unsafe { MFCreateSample() }?;
-    unsafe {
-        sample.AddBuffer(&buffer)?;
-        sample.SetSampleTime(time)?;
-        sample.SetSampleDuration(duration)?;
-        writer.WriteSample(stream, &sample)?;
-    }
-    Ok(())
-}
-
 struct AudioFeed {
     tracks: Vec<Vec<i16>>,
     written: usize,
@@ -347,12 +336,13 @@ impl AudioFeed {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(chunk.as_ptr() as *const u8, chunk.len() * 2)
                 };
-                write_bytes(
+                write_filled(
                     &output.writer,
                     *stream,
-                    bytes,
+                    bytes.len(),
                     time,
                     Self::time_of(end) - time,
+                    |out| out.copy_from_slice(bytes),
                 )?;
             }
             self.written = end;
@@ -364,9 +354,8 @@ impl AudioFeed {
 fn top_down_into(bytes: &[u8], width: u32, height: u32, stride: i32, pixels: &mut Vec<u8>) {
     let row = (width * 4) as usize;
     let pitch = stride.unsigned_abs() as usize;
-    pixels.clear();
-    pixels.reserve(row * height as usize);
-    for line in 0..height as usize {
+    pixels.resize(row * height as usize, 0);
+    rows_parallel(pixels, row, |line, target| {
         let source = if stride < 0 {
             height as usize - 1 - line
         } else {
@@ -374,10 +363,10 @@ fn top_down_into(bytes: &[u8], width: u32, height: u32, stride: i32, pixels: &mu
         };
         let start = source * pitch;
         match bytes.get(start..start + row) {
-            Some(chunk) => pixels.extend_from_slice(chunk),
-            None => pixels.resize(pixels.len() + row, 0),
+            Some(chunk) => target.copy_from_slice(chunk),
+            None => target.fill(0),
         }
-    }
+    });
 }
 
 fn has_effects(edit: &Edit, at: Duration) -> bool {
@@ -473,7 +462,7 @@ fn compose(
     scale_into(&plane, rect, size.0, size.1, out);
 }
 
-fn write_frame(
+fn write_filled(
     writer: &IMFSinkWriter,
     stream: u32,
     length: usize,
@@ -505,6 +494,18 @@ pub fn render(
     destination: &Path,
     progress: &dyn Fn(f32),
 ) -> Result<()> {
+    discard_on_failure(destination, |started| {
+        encode(source, edit, destination, progress, started)
+    })
+}
+
+fn encode(
+    source: &Path,
+    edit: &Edit,
+    destination: &Path,
+    progress: &dyn Fn(f32),
+    started: &Cell<bool>,
+) -> Result<()> {
     if edit.span.length().is_zero() {
         return Err(MediaError::EmptyRange);
     }
@@ -520,6 +521,7 @@ pub fn render(
         video.fps,
         audio.len(),
         edit.bitrate,
+        started,
     )?;
     let mut feed = AudioFeed {
         tracks: audio,
@@ -577,7 +579,7 @@ pub fn render(
         let at = Duration::from_nanos(time as u64 * 100);
         let fed = feed.write_until(&output, out_time);
         let written = fed.and_then(|()| {
-            write_frame(
+            write_filled(
                 &output.writer,
                 output.video,
                 frame_bytes,
@@ -713,6 +715,60 @@ mod tests {
             apply(&mut pixels, SIZE, &edit, at, &mut masks);
             assert_eq!(pixels, uncached(&edit, at), "{at:?}");
             assert_ne!(pixels, noise(), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn frames_are_copied_top_down_and_missing_rows_are_black() {
+        let (width, height) = (300u32, 260u32);
+        let row = width as usize * 4;
+        for pitch in [row, row + 20] {
+            let full: Vec<u8> = (0..pitch * height as usize)
+                .map(|at| (at * 31 % 251) as u8 + 1)
+                .collect();
+            for bytes in [&full[..], &full[..pitch * 200 + 7]] {
+                for flipped in [false, true] {
+                    let mut expected = Vec::new();
+                    for line in 0..height as usize {
+                        let source = if flipped {
+                            height as usize - 1 - line
+                        } else {
+                            line
+                        };
+                        match bytes.get(source * pitch..source * pitch + row) {
+                            Some(chunk) => expected.extend_from_slice(chunk),
+                            None => expected.resize(expected.len() + row, 0),
+                        }
+                    }
+                    let stride = if flipped {
+                        -(pitch as i32)
+                    } else {
+                        pitch as i32
+                    };
+                    let mut pixels = vec![7u8; 12];
+                    for _ in 0..2 {
+                        top_down_into(bytes, width, height, stride, &mut pixels);
+                        assert_eq!(pixels, expected, "{pitch} {flipped}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_searched_audio_frame_is_the_one_a_scan_finds() {
+        for rate in [44_100u32, 48_000] {
+            for time in [0i64, 213_333, 98_765_432_101] {
+                let frames = 1024;
+                let last = time + frames as i64 * HNS / i64::from(rate);
+                let targets = (time - 300..last + 300).step_by(97);
+                for target in targets.chain([i64::MIN, i64::MAX]) {
+                    let scanned = (0..frames)
+                        .find(|index| time + *index as i64 * HNS / i64::from(rate) >= target)
+                        .unwrap_or(frames);
+                    assert_eq!(first_frame_from(frames, time, rate, target), scanned);
+                }
+            }
         }
     }
 

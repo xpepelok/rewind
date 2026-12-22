@@ -1,8 +1,9 @@
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 
 use crate::error::Result;
+use crate::repair::repair;
 use crate::settings::Settings;
 
 const TEMP_SUFFIX: &str = "tmp";
@@ -25,13 +26,17 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
             Err(error) => return Err(error.into()),
         };
-        match serde_json::from_slice(raw.strip_prefix(BOM).unwrap_or(&raw)) {
-            Ok(settings) => Ok(settings),
-            Err(_) => {
-                fs::rename(&self.path, self.path.with_extension(CORRUPT_SUFFIX))?;
-                Ok(Settings::default())
-            }
+        let text = raw.strip_prefix(BOM).unwrap_or(&raw);
+        if let Ok(settings) = serde_json::from_slice(text) {
+            return Ok(settings);
         }
+        let aside = self.path.with_extension(CORRUPT_SUFFIX);
+        if let Some(settings) = repair(text) {
+            fs::write(aside, &raw).ok();
+            return Ok(settings);
+        }
+        fs::rename(&self.path, aside)?;
+        Ok(Settings::default())
     }
 
     pub fn save(&self, settings: &Settings) -> Result<()> {
@@ -39,7 +44,11 @@ impl Store {
             fs::create_dir_all(parent)?;
         }
         let temp = self.path.with_extension(TEMP_SUFFIX);
-        fs::write(&temp, serde_json::to_vec_pretty(settings)?)?;
+        let text = serde_json::to_vec_pretty(settings)?;
+        let mut file = File::create(&temp)?;
+        file.write_all(&text)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&temp, &self.path)?;
         Ok(())
     }
@@ -77,6 +86,40 @@ mod tests {
         raw.extend_from_slice(br#"{"replay_enabled": true}"#);
         fs::write(&path, raw).unwrap();
         assert!(Store::new(path).load().unwrap().replay_enabled);
+    }
+
+    #[test]
+    fn a_full_file_loads_and_saves_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = crate::repair::tests::unusual();
+        let raw = serde_json::to_vec_pretty(&settings).unwrap();
+        fs::write(&path, &raw).unwrap();
+        let store = Store::new(path.clone());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded, settings);
+        store.save(&loaded).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_repaired_file_is_copied_aside_and_stays_until_the_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"replay_enabled": true, "interface": {"stats_corner": "Middle"}}"#;
+        fs::write(&path, raw).unwrap();
+        let store = Store::new(path.clone());
+        let expected = Settings {
+            replay_enabled: true,
+            ..Settings::default()
+        };
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded, expected);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        store.save(&loaded).unwrap();
+        assert_eq!(store.load().unwrap(), expected);
+        assert_eq!(fs::read(path.with_extension("corrupt")).unwrap(), raw);
     }
 
     #[test]

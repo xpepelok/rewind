@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rewind_config::Paths;
 
 const SCRATCH_DIR: &str = "scratch";
+const COPY_SUFFIX: &str = "обрезка";
 const SHARE_DIR: &str = "Rewind Share";
 const SHARE_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const SIZE_MARGIN: f64 = 0.92;
@@ -81,7 +82,6 @@ pub fn share_file(source: &Path) -> PathBuf {
         .unwrap_or_default();
     directory.join(format!("{}.mp4", stem.trim_end_matches(".DVR")))
 }
-const COPY_SUFFIX: &str = "обрезка";
 
 pub fn scratch_dir() -> PathBuf {
     Paths::resolve().data.join(SCRATCH_DIR)

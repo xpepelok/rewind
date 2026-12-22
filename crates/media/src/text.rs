@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::HSTRING;
 
 use crate::annotate::{Align, Anchor, TextStyle};
-use crate::effects::Image;
+use crate::effects::{Image, mix};
 
 const PADDING: i32 = 4;
 const SHADOW_OFFSET: i32 = 2;
@@ -134,15 +134,8 @@ fn blend(image: &mut Image, mask: &Mask, origin: (i32, i32), color: [u8; 3], opa
                 continue;
             }
             let amount = mask.values[(y * mask.width + x) as usize] * opacity;
-            if amount <= 0.0 {
-                continue;
-            }
             let at = ty as usize * stride + tx as usize * 4;
-            let pixel = &mut image.pixels[at..at + 3];
-            for (channel, target) in pixel.iter_mut().zip([blue, green, red]) {
-                *channel =
-                    (f32::from(*channel) * (1.0 - amount) + f32::from(target) * amount) as u8;
-            }
+            mix(&mut image.pixels[at..at + 4], [blue, green, red], amount);
         }
     }
 }

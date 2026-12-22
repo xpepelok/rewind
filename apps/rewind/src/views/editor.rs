@@ -7,9 +7,9 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Render,
-    RenderImage, SharedString, Size, Subscription, Task, Window, canvas, div, fill, img, point,
-    prelude::*, px, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    Render, RenderImage, ScrollHandle, SharedString, Size, Subscription, Task, Window, canvas, div,
+    fill, img, point, prelude::*, px, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
@@ -22,9 +22,13 @@ use rewind_media::{
 use rewind_trace::{Traced, trace};
 
 mod frame;
+mod fullscreen;
+mod sound;
 mod tools;
 
 use frame::FrameMenu;
+use fullscreen::Fullscreen;
+use sound::Listening;
 use tools::{Item, LaneDrag, StageDrag, Tool};
 
 use crate::assets::{Icon, icon};
@@ -43,6 +47,7 @@ use crate::ui::{
     Avatar, ButtonKind, Dropdown, Selector, Toggle, button, checkbox, divider, field, hint, label,
     section, setting_row, strong,
 };
+use crate::views::overlay::{Memo, PROBE_REFRESH};
 
 const SIDEBAR_WIDTH: f32 = 400.0;
 const TRACK_HEIGHT: f32 = 56.0;
@@ -53,6 +58,7 @@ const SEEK_STEP: f64 = 5.0;
 const STRIP_FRAMES: u32 = 12;
 const STRIP_HEIGHT: u32 = 90;
 const STRIP_WORKERS: usize = 4;
+const PROGRESS_POLL: Duration = Duration::from_millis(33);
 const DROPDOWN_IN: Duration = Duration::from_millis(120);
 const DROPDOWN_KEY: Key = Key::of("editor.dropdown");
 
@@ -109,8 +115,15 @@ pub struct Editor {
     lane: Option<Bounds<Pixels>>,
     ink: usize,
     ink_size: usize,
-    preview_audio: Option<(Mix, bool)>,
+    preview_audio: Option<(Mix, bool, Listening)>,
+    listening: Listening,
+    volume_wheel: f32,
+    fullscreen: Option<Fullscreen>,
+    before_click: Option<PlayerState>,
+    sidebar_scroll: ScrollHandle,
     progress: Arc<Mutex<f32>>,
+    progress_watch: Option<Task<()>>,
+    faces: Memo<(), Vec<Avatar>>,
     dragging: Option<Handle>,
     track: Option<Bounds<Pixels>>,
     title: Entity<TextInput>,
@@ -257,7 +270,10 @@ impl Editor {
                 .multiline()
                 .max_chars(DESCRIPTION_LIMIT)
         });
-        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        let subscription = cx.observe(&state, |editor: &mut Self, _, cx| {
+            editor.faces.clear();
+            cx.notify();
+        });
         let mut editor = Self {
             state,
             path,
@@ -278,7 +294,14 @@ impl Editor {
             ink: 0,
             ink_size: tools::DEFAULT_INK_SIZE,
             preview_audio: None,
+            listening: cx.try_global::<Listening>().copied().unwrap_or_default(),
+            volume_wheel: 0.0,
+            fullscreen: None,
+            before_click: None,
+            sidebar_scroll: ScrollHandle::new(),
             progress: Arc::new(Mutex::new(0.0)),
+            progress_watch: None,
+            faces: Memo::default(),
             dragging: None,
             track: None,
             title,
@@ -541,7 +564,13 @@ impl Editor {
         self.apply_drag(event.position.x, cx);
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pointer_moved(event.position, window, cx);
         if self.on_stage_move(event.position, cx) || self.on_lane_move(event.position, cx) {
             return;
         }
@@ -560,7 +589,8 @@ impl Editor {
         if self.is_typing(window, cx) {
             return;
         }
-        if self.shortcut(&event.keystroke.key, cx) {
+        self.wake_controls(window, cx);
+        if self.shortcut(event, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -575,6 +605,7 @@ impl Editor {
                 } else if self.confirm.is_some() || self.picker.is_some() {
                     self.confirm = None;
                     self.picker = None;
+                } else if self.leave_fullscreen(cx) {
                 } else if self.tool != Tool::Pointer {
                     self.tool = Tool::Pointer;
                 } else if self.selected.is_some() {
@@ -587,16 +618,6 @@ impl Editor {
             _ => return,
         }
         cx.stop_propagation();
-    }
-
-    pub fn shortcut(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        match key {
-            "space" => self.toggle_play(cx),
-            "left" => self.seek_by(-SEEK_STEP, cx),
-            "right" => self.seek_by(SEEK_STEP, cx),
-            _ => return false,
-        }
-        true
     }
 
     fn toggle_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
@@ -621,6 +642,7 @@ impl Editor {
     }
 
     pub fn release_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_fullscreen(cx);
         self._probe = None;
         self.player = None;
         if let Some(old) = self.frame.take() {
@@ -635,6 +657,33 @@ impl Editor {
         let progress = self.progress.clone();
         *progress.lock() = 0.0;
         move |value| *progress.lock() = value
+    }
+
+    fn percent(&self) -> u32 {
+        (*self.progress.lock() * 100.0).round() as u32
+    }
+
+    fn start_work(&mut self, cx: &mut Context<Self>) {
+        self.leave_fullscreen(cx);
+        self.busy = true;
+        cx.notify();
+        let mut shown = self.percent();
+        self.progress_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_POLL).await;
+                let busy = this.update(cx, |editor, cx| {
+                    let percent = editor.percent();
+                    if editor.busy && percent != shown {
+                        shown = percent;
+                        cx.notify();
+                    }
+                    editor.busy
+                });
+                if !busy.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
     }
 
     fn save_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -653,8 +702,7 @@ impl Editor {
         let target = self.state.read(cx).settings.sharing.quick;
         let (source, edit) = (self.path.clone(), self.edit.clone());
         let report = self.progress_reporter();
-        self.busy = true;
-        cx.notify();
+        self.start_work(cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -693,8 +741,7 @@ impl Editor {
         job: impl FnOnce() -> rewind_media::Result<()> + Send + 'static,
         reload: bool,
     ) {
-        self.busy = true;
-        cx.notify();
+        self.start_work(cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -796,8 +843,7 @@ impl Editor {
         }
         let (source, destination) = (self.path.clone(), scratch_file());
         let report = self.progress_reporter();
-        self.busy = true;
-        cx.notify();
+        self.start_work(cx);
         cx.spawn_in(window, async move |this, cx| {
             let target = destination.clone();
             let outcome = cx
@@ -915,7 +961,11 @@ impl Editor {
             .flex()
             .items_center()
             .justify_center()
-            .bg(p.stage)
+            .bg(if self.is_fullscreen() {
+                gpui::black()
+            } else {
+                p.stage
+            })
             .when_some(self.frame.clone(), |stage, frame| {
                 stage.child(img(frame).size_full().object_fit(ObjectFit::Contain))
             })
@@ -933,6 +983,15 @@ impl Editor {
     fn transport(&self, state: PlayerState, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette();
         let position = Duration::from_secs_f64(state.position.max(0.0));
+        let over = self.is_fullscreen();
+        let (text, muted, glyph) = if over {
+            (p.white, alpha(p.white, 0.7), p.white)
+        } else {
+            (p.text, p.muted, p.icon)
+        };
+        let volume = self.volume(over, cx);
+        let speed = over.then(|| self.speed_picker(cx));
+        let fullscreen = self.fullscreen_button(glyph, cx);
         div()
             .flex_none()
             .flex()
@@ -965,19 +1024,22 @@ impl Editor {
             )
             .child(
                 div()
+                    .flex_none()
                     .text_size(px(CONTROL_TEXT))
-                    .text_color(p.text)
+                    .text_color(text)
                     .child(format!(
                         "{} / {}",
                         precise(position),
                         precise(self.duration())
                     )),
             )
+            .child(volume)
             .child(div().flex_1())
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(SMALL_TEXT))
-                    .text_color(p.muted)
+                    .text_color(muted)
                     .child(format!(
                         "Фрагмент: {} — {} ({})",
                         precise(self.edit.span.start),
@@ -985,6 +1047,8 @@ impl Editor {
                         format_duration(self.edit.span.length())
                     )),
             )
+            .children(speed)
+            .child(fullscreen)
             .into_any_element()
     }
 
@@ -1101,10 +1165,7 @@ impl Editor {
         let enabled = (!whole || rendered) && !self.busy;
         let quick = self.state.read(cx).settings.sharing.quick;
         let status = if self.busy {
-            format!(
-                "Обработка… {}%",
-                (*self.progress.lock() * 100.0).round() as u32
-            )
+            format!("Обработка… {}%", self.percent())
         } else {
             String::new()
         };
@@ -1233,8 +1294,8 @@ impl Editor {
 
     fn source_height(&self) -> u32 {
         self.info.as_ref().map_or(0, |info| {
-            let mut whole = self.edit.clone();
-            whole.height = None;
+            let mut whole = Edit::new(self.edit.span);
+            whole.crop = self.edit.crop;
             whole.output_size(info.width, info.height).1.1
         })
     }
@@ -1271,7 +1332,16 @@ impl Editor {
             })
     }
 
-    fn publish_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn faces(&mut self, cx: &App) -> Vec<Avatar> {
+        let accounts = &self.state.read(cx).youtube.accounts.accounts;
+        self.faces
+            .get((), Some(PROBE_REFRESH), Instant::now(), |()| {
+                accounts.iter().map(Avatar::of).collect()
+            })
+            .clone()
+    }
+
+    fn publish_section(&self, faces: Vec<Avatar>, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette();
         let channels = &self.state.read(cx).youtube;
         let supported = channels.supported;
@@ -1282,7 +1352,6 @@ impl Editor {
             .iter()
             .map(|account| (account.id.clone(), account.display_name()))
             .collect();
-        let faces: Vec<Avatar> = channels.accounts.accounts.iter().map(Avatar::of).collect();
         let active = channels.accounts.active().map(|account| account.id.clone());
         let running = channels.queue.running().map(|task| {
             (
@@ -1541,8 +1610,9 @@ impl Editor {
         column.into_any_element()
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette();
+        let faces = self.faces(cx);
         div()
             .flex_none()
             .w(px(SIDEBAR_WIDTH))
@@ -1558,11 +1628,12 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .child(self.trim_section(cx))
                     .child(divider(&p))
                     .child(self.mixer_section(cx))
                     .child(divider(&p))
-                    .child(self.publish_section(cx)),
+                    .child(self.publish_section(faces, cx)),
             )
             .child(divider(&p))
             .child(
@@ -1630,11 +1701,50 @@ impl Editor {
     }
 }
 
+impl Editor {
+    fn windowed_layer(
+        &mut self,
+        stage: AnyElement,
+        state: PlayerState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.header(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .bg(p.panel)
+                            .child(stage)
+                            .child(self.toolbar(cx))
+                            .child(self.transport(state, cx))
+                            .child(self.timeline(state, cx))
+                            .child(self.lane(cx)),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(p.header))
+                    .child(self.sidebar(cx)),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette();
-        motion::keep_alive(window, cx);
         let state = self.player_state();
+        self.tend_controls(state.playing, window, cx);
+        motion::keep_alive(window, cx);
         if state.playing {
             let position = Duration::from_secs_f64(state.position.max(0.0));
             if position >= self.edit.span.end
@@ -1645,17 +1755,13 @@ impl Render for Editor {
             }
         }
         self.sync_audio();
-        if self.busy {
-            window.request_animation_frame();
-        }
-        let header = self.header(cx);
         let flash = self.flash(window, cx);
         let stage = self.stage(flash, cx);
-        let transport = self.transport(state, cx);
-        let timeline = self.timeline(state, cx);
-        let toolbar = self.toolbar(cx);
-        let lane = self.lane(cx);
-        let sidebar = self.sidebar(cx);
+        let content = if self.is_fullscreen() {
+            self.fullscreen_layer(stage, state, cx)
+        } else {
+            self.windowed_layer(stage, state, cx)
+        };
         let dialog = self.confirm.map(|confirm| self.dialog(confirm, cx));
         let frame_menu = self.frame_menu_layer(window, cx);
         let backdrop = self.picker.map(|_| {
@@ -1682,35 +1788,18 @@ impl Render for Editor {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|editor, _, _, cx| {
+                cx.listener(|editor, event: &MouseUpEvent, window, cx| {
                     editor.dragging = None;
                     editor.lane_drag = None;
-                    editor.on_stage_up(cx);
+                    editor.on_stage_up(event.click_count, window, cx);
+                    editor.wake_controls(window, cx);
                     cx.notify();
                 }),
             )
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .bg(p.panel)
-                            .child(stage)
-                            .child(toolbar)
-                            .child(transport)
-                            .child(timeline)
-                            .child(lane),
-                    )
-                    .child(div().w(px(1.0)).h_full().bg(p.header))
-                    .child(sidebar),
+            .capture_any_mouse_down(
+                cx.listener(|editor, _, window, cx| editor.wake_controls(window, cx)),
             )
+            .child(content)
             .children(backdrop)
             .children(dialog)
             .children(frame_menu)

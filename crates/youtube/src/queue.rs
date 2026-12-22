@@ -138,10 +138,7 @@ impl Queue {
     }
 
     pub fn load_in(directory: &Path, zone: Zone) -> Self {
-        let Ok(text) = std::fs::read_to_string(directory.join(QUEUE_FILE)) else {
-            return Self::default();
-        };
-        let mut queue: Self = serde_json::from_str(&text).unwrap_or_default();
+        let mut queue: Self = crate::store::load(&directory.join(QUEUE_FILE));
         queue.upgrade_format(zone);
         queue.reclaim_interrupted();
         queue
@@ -161,10 +158,7 @@ impl Queue {
     }
 
     pub fn save(&self, directory: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(directory)?;
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        std::fs::write(directory.join(QUEUE_FILE), text)
+        crate::store::save(&directory.join(QUEUE_FILE), self)
     }
 
     pub fn reclaim_interrupted(&mut self) {
@@ -178,7 +172,7 @@ impl Queue {
                 TaskState::Waiting
             } else {
                 TaskState::Failed {
-                    note: FailureNote::interrupted(),
+                    note: Failure::Interrupted.after_done().note(),
                 }
             };
             task.percent = 0;
@@ -322,17 +316,14 @@ impl Queue {
     }
 
     pub fn progress(&mut self, id: &str, stage: Stage, percent: u32) -> bool {
+        let percent = percent.min(100);
         match self.get_mut(id) {
-            Some(task) => {
-                if stage > task.stage {
-                    task.stage = stage;
-                    task.percent = percent.min(100);
-                } else if stage == task.stage {
-                    task.percent = task.percent.max(percent.min(100));
-                }
+            Some(task) if (stage, percent) > (task.stage, task.percent) => {
+                task.stage = stage;
+                task.percent = percent;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -563,6 +554,33 @@ mod tests {
     }
 
     #[test]
+    fn progress_says_whether_anything_on_the_row_moved() {
+        let mut queue = queue_with(1);
+        let id = queue.tasks[0].id.clone();
+        for (stage, percent, moved) in [
+            (Stage::Opening, 0, false),
+            (Stage::Uploading, 0, true),
+            (Stage::Uploading, 0, false),
+            (Stage::Uploading, 30, true),
+            (Stage::Uploading, 30, false),
+            (Stage::Uploading, 10, false),
+            (Stage::Uploading, 400, true),
+            (Stage::Uploading, 100, false),
+            (Stage::Publishing, 0, true),
+            (Stage::Processing, 100, false),
+        ] {
+            let before = queue.get(&id).cloned();
+            assert_eq!(
+                queue.progress(&id, stage, percent),
+                moved,
+                "{stage:?} {percent}"
+            );
+            assert_eq!(queue.get(&id).cloned() != before, moved);
+        }
+        assert!(!queue.progress("missing", Stage::Done, 100));
+    }
+
+    #[test]
     fn a_percentage_beyond_a_hundred_never_reaches_a_progress_bar() {
         let mut queue = queue_with(1);
         let id = queue.tasks[0].id.clone();
@@ -608,7 +626,10 @@ mod tests {
         let mut reloaded = Queue::load(&directory);
         let task = reloaded.get(&id).expect("task");
         let note = task.failure_note().expect("it is marked as stopped");
-        assert!(note.worth_retrying(), "one press puts it back");
+        assert!(
+            !note.worth_retrying(),
+            "the video may be public, so a retry has to be confirmed"
+        );
         assert!(!note.auth && !note.cancelled);
         assert!(
             reloaded.next_waiting().is_none(),

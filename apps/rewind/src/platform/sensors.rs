@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, HMODULE};
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+};
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -28,7 +29,7 @@ use rewind_trace::trace;
 
 const AREA: &str = "sensors";
 const EVERY: Duration = Duration::from_secs(1);
-const IDLE: Duration = Duration::from_millis(500);
+const RELIST: Duration = Duration::from_secs(30);
 const NVML_OK: i32 = 0;
 const CORE_TEMPERATURE: u32 = 0;
 const GRAPHICS_CLOCK: u32 = 0;
@@ -308,7 +309,7 @@ impl Clock {
         let mut value = PDH_FMT_COUNTERVALUE::default();
         let read =
             unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
-        (read == ERROR_SUCCESS.0).then(|| unsafe { value.Anonymous.doubleValue })
+        (read == ERROR_SUCCESS.0).then_some(unsafe { value.Anonymous.doubleValue })
     }
 
     fn megahertz(&self) -> Option<u32> {
@@ -320,7 +321,24 @@ impl Clock {
     }
 }
 
-fn network_total() -> Option<(u64, u64)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Traffic {
+    interface: u64,
+    received: u64,
+    sent: u64,
+}
+
+fn traffic_of(row: &MIB_IF_ROW2) -> Option<Traffic> {
+    (row.OperStatus == IfOperStatusUp
+        && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0)
+        .then_some(Traffic {
+            interface: unsafe { row.InterfaceLuid.Value },
+            received: row.InOctets,
+            sent: row.OutOctets,
+        })
+}
+
+fn every_interface() -> Option<Vec<Traffic>> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     if unsafe { GetIfTable2(&mut table) } != ERROR_SUCCESS || table.is_null() {
         return None;
@@ -328,17 +346,69 @@ fn network_total() -> Option<(u64, u64)> {
     let rows = unsafe {
         std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
     };
-    let total = rows
-        .iter()
-        .filter(|row| {
-            row.OperStatus == IfOperStatusUp
-                && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0
-        })
-        .fold((0u64, 0u64), |(down, up), row| {
-            (down + row.InOctets, up + row.OutOctets)
-        });
+    let found = rows.iter().filter_map(traffic_of).collect();
     unsafe { FreeMibTable(table.cast()) };
-    Some(total)
+    Some(found)
+}
+
+fn one_interface(interface: u64) -> Option<Traffic> {
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: NET_LUID_LH { Value: interface },
+        ..Default::default()
+    };
+    (unsafe { GetIfEntry2(&mut row) } == ERROR_SUCCESS)
+        .then(|| traffic_of(&row))
+        .flatten()
+}
+
+fn moved(before: &[Traffic], after: &[Traffic]) -> (u64, u64) {
+    after
+        .iter()
+        .filter_map(|now| {
+            let then = before.iter().find(|then| then.interface == now.interface)?;
+            Some((
+                now.received.saturating_sub(then.received),
+                now.sent.saturating_sub(then.sent),
+            ))
+        })
+        .fold((0, 0), |(down, up), (received, sent)| {
+            (down + received, up + sent)
+        })
+}
+
+struct Network {
+    listed: Instant,
+    last: Vec<Traffic>,
+}
+
+impl Network {
+    fn open() -> Option<Self> {
+        Some(Self {
+            last: every_interface()?,
+            listed: Instant::now(),
+        })
+    }
+
+    fn step(&mut self) -> Option<(u64, u64)> {
+        let known = (!self.last.is_empty() && self.listed.elapsed() < RELIST)
+            .then(|| {
+                self.last
+                    .iter()
+                    .map(|traffic| one_interface(traffic.interface))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        let now = match known {
+            Some(now) => now,
+            None => {
+                self.listed = Instant::now();
+                every_interface()?
+            }
+        };
+        let bytes = moved(&self.last, &now);
+        self.last = now;
+        Some(bytes)
+    }
 }
 
 fn battery() -> Option<u32> {
@@ -373,9 +443,16 @@ fn foreground_process() -> Option<u32> {
     (process != 0 && process != std::process::id()).then_some(process)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Demand {
+    pub sensors: bool,
+    pub network: bool,
+    pub frames: bool,
+}
+
 struct Shared {
-    wanted: AtomicBool,
-    frames: AtomicBool,
+    demand: Mutex<Demand>,
+    changed: Condvar,
     folder: Mutex<PathBuf>,
     reading: Mutex<Reading>,
 }
@@ -388,8 +465,8 @@ pub struct Sensors {
 impl Sensors {
     pub fn start() -> Self {
         let shared = Arc::new(Shared {
-            wanted: AtomicBool::new(false),
-            frames: AtomicBool::new(false),
+            demand: Mutex::new(Demand::default()),
+            changed: Condvar::new(),
             folder: Mutex::new(PathBuf::new()),
             reading: Mutex::new(Reading::default()),
         });
@@ -401,12 +478,16 @@ impl Sensors {
         Self { shared }
     }
 
-    pub fn want(&self, wanted: bool, frames: bool, folder: &Path) {
-        self.shared.wanted.store(wanted, Ordering::Relaxed);
-        self.shared.frames.store(frames, Ordering::Relaxed);
-        let mut known = self.shared.folder.lock();
-        if known.as_path() != folder {
-            *known = folder.to_owned();
+    pub fn want(&self, demand: Demand, folder: &Path) {
+        {
+            let mut known = self.shared.folder.lock();
+            if known.as_path() != folder {
+                *known = folder.to_owned();
+            }
+        }
+        let before = std::mem::replace(&mut *self.shared.demand.lock(), demand);
+        if before != demand {
+            self.shared.changed.notify_one();
         }
     }
 
@@ -420,18 +501,28 @@ fn watch(shared: &Shared) {
     let mut clock: Option<Option<Clock>> = None;
     let mut times = None;
     let mut cores: Vec<(u64, u64)> = Vec::new();
-    let mut network: Option<(u64, u64)> = None;
+    let mut network: Option<Network> = None;
     loop {
-        let tracing = shared.frames.load(Ordering::Relaxed);
-        frames::want(tracing);
-        if tracing && let Some(process) = foreground_process() {
+        let demand = *shared.demand.lock();
+        frames::want(demand.frames);
+        if demand.frames
+            && let Some(process) = foreground_process()
+        {
             frames::follow(process);
         }
-        if !shared.wanted.load(Ordering::Relaxed) {
+        if !demand.sensors {
             times = None;
             cores.clear();
             network = None;
-            std::thread::sleep(if tracing { EVERY } else { IDLE });
+            *shared.reading.lock() = Reading::default();
+            if demand.frames {
+                std::thread::sleep(EVERY);
+            } else {
+                let mut demand = shared.demand.lock();
+                while *demand == Demand::default() {
+                    shared.changed.wait(&mut demand);
+                }
+            }
             continue;
         }
         let card = card.get_or_insert_with(|| {
@@ -456,14 +547,16 @@ fn watch(shared: &Shared) {
             .get_or_insert_with(Clock::open)
             .as_ref()
             .and_then(Clock::megahertz);
-        let network_now = network_total();
-        reading.network_bytes = network.zip(network_now).map(|(before, after)| {
-            (
-                after.0.saturating_sub(before.0),
-                after.1.saturating_sub(before.1),
-            )
-        });
-        network = network_now;
+        if !demand.network {
+            network = None;
+        } else if let Some(known) = &mut network {
+            reading.network_bytes = known.step();
+            if reading.network_bytes.is_none() {
+                network = None;
+            }
+        } else {
+            network = Network::open();
+        }
         reading.battery = battery();
         reading.disk_free_gb = disk_free_gb(&shared.folder.lock().clone());
         *shared.reading.lock() = reading;
@@ -500,6 +593,39 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_set_of_interfaces_gives_no_jump() {
+        let at = |interface: u64, received: u64, sent: u64| Traffic {
+            interface,
+            received,
+            sent,
+        };
+        let before = [at(1, 1000, 100), at(2, 5000, 500)];
+        assert_eq!(
+            moved(&before, &[at(2, 5030, 503), at(1, 1010, 101)]),
+            (40, 4)
+        );
+        assert_eq!(
+            moved(&before, &[at(1, 1010, 101), at(3, 900_000, 90_000)]),
+            (10, 1)
+        );
+        assert_eq!(moved(&before, &[at(1, 1010, 101)]), (10, 1));
+        assert_eq!(moved(&before, &[at(3, 900_000, 90_000)]), (0, 0));
+        assert_eq!(moved(&before, &[at(1, 5, 5), at(2, 5001, 500)]), (1, 0));
+        assert_eq!(moved(&[], &[]), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "reads this machine"]
+    fn single_reads_cover_the_same_interfaces_as_the_table() {
+        let listed = every_interface().expect("table");
+        for traffic in &listed {
+            let single = one_interface(traffic.interface).expect("entry");
+            assert_eq!(single.interface, traffic.interface);
+            assert!(single.received >= traffic.received && single.sent >= traffic.sent);
+        }
+    }
+
+    #[test]
     fn memory_is_counted_in_megabytes() {
         assert_eq!(megabytes(3 * BYTES_PER_MB, 8 * BYTES_PER_MB), (3, 8));
     }
@@ -508,8 +634,13 @@ mod tests {
     #[ignore = "reads this machine"]
     fn this_machine_reports_its_sensors() {
         let sensors = Sensors::start();
-        sensors.want(true, false, Path::new("C:\\"));
-        std::thread::sleep(EVERY * 2 + IDLE * 2);
+        let demand = Demand {
+            sensors: true,
+            network: true,
+            frames: false,
+        };
+        sensors.want(demand, Path::new("C:\\"));
+        std::thread::sleep(EVERY * 3);
         let reading = sensors.reading();
         println!("{reading:?}");
         assert!(reading.cpu_load.is_some() && reading.memory_mb.is_some());

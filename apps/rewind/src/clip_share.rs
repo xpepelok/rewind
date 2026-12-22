@@ -1,7 +1,8 @@
 use std::path::Path;
+use std::time::Duration;
 
 use rewind_config::QuickShare;
-use rewind_media::{AUDIO_BITS_PER_SECOND, Edit, Span, export, probe};
+use rewind_media::{AUDIO_BITS_PER_SECOND, Edit, Span, audio_tracks, export, probe};
 
 use crate::editor_files::{SharePlan, share_file, share_plan};
 
@@ -36,6 +37,38 @@ pub struct SharedClip {
     pub over: bool,
 }
 
+struct Source {
+    size: u64,
+    length: Duration,
+    height: u32,
+    tracks: usize,
+}
+
+fn plan(limit: u64, source: &Source, edit: &Edit) -> SharePlan {
+    let plan = |edited| {
+        share_plan(
+            limit,
+            source.size,
+            source.length,
+            edit.span.length(),
+            source.height,
+            edited,
+            AUDIO_BITS_PER_SECOND,
+        )
+    };
+    let wanted = plan(edit.needs_render());
+    if wanted != SharePlan::Copy || source.tracks < 2 {
+        return wanted;
+    }
+    match plan(true) {
+        SharePlan::Encode { bitrate, .. } => SharePlan::Encode {
+            bitrate,
+            height: None,
+        },
+        _ => SharePlan::Copy,
+    }
+}
+
 pub fn share_clip(
     source: &Path,
     edit: Option<Edit>,
@@ -53,15 +86,13 @@ pub fn share_clip(
     };
     let limit = target.limit_bytes();
     let file_size = std::fs::metadata(source).map_or(0, |meta| meta.len());
-    match share_plan(
-        limit,
-        file_size,
-        info.duration,
-        edit.span.length(),
-        source_height,
-        edit.needs_render(),
-        AUDIO_BITS_PER_SECOND,
-    ) {
+    let known = Source {
+        size: file_size,
+        length: info.duration,
+        height: source_height,
+        tracks: audio_tracks(source).unwrap_or(1),
+    };
+    match plan(limit, &known, &edit) {
         SharePlan::Copy if !edit.needs_render() && edit.span == Span::whole(info.duration) => {
             crate::platform::clipboard::copy_file(source).map_err(ShareError::Failed)?;
             return Ok(SharedClip {
@@ -105,5 +136,46 @@ pub fn outcome_toast(
         ),
         Err(ShareError::TooLong(seconds)) => (text::too_long(target.app(), *seconds), None, true),
         Err(ShareError::Failed(reason)) => (text::FAILED.to_owned(), Some(reason.clone()), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: u64 = 10_000_000;
+
+    fn of(size: u64, seconds: u64, tracks: usize) -> SharePlan {
+        let length = Duration::from_secs(seconds);
+        let source = Source {
+            size,
+            length,
+            height: 1080,
+            tracks,
+        };
+        plan(LIMIT, &source, &Edit::new(Span::whole(length)))
+    }
+
+    #[test]
+    fn a_small_clip_is_copied_only_with_a_single_audio_track() {
+        assert_eq!(of(1_000_000, 10, 0), SharePlan::Copy);
+        assert_eq!(of(1_000_000, 10, 1), SharePlan::Copy);
+        assert!(matches!(of(1_000_000, 10, 2), SharePlan::Encode { .. }));
+    }
+
+    #[test]
+    fn merging_tracks_of_a_clip_that_fits_never_shrinks_or_refuses_it() {
+        assert!(matches!(
+            of(9_000_000, 120, 3),
+            SharePlan::Encode { height: None, .. }
+        ));
+        assert_eq!(of(9_000_000, 3_600, 3), SharePlan::Copy);
+    }
+
+    #[test]
+    fn a_clip_over_the_limit_is_planned_the_same_for_any_number_of_tracks() {
+        for seconds in [30, 120, 3_600] {
+            assert_eq!(of(90_000_000, seconds, 1), of(90_000_000, seconds, 3));
+        }
     }
 }

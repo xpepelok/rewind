@@ -202,7 +202,7 @@ impl Picture {
         then: impl FnOnce(&mut Self, Option<Vec<u8>>, &mut Context<Self>) + 'static,
     ) {
         self.board.commit_text(window, cx);
-        self.menu = None;
+        self.close_menu(window, cx);
         let Some(job) = self.rendered() else {
             then(self, None, cx);
             return;
@@ -285,8 +285,8 @@ impl Picture {
         cx.notify();
     }
 
-    fn start_editing(&mut self, cx: &mut Context<Self>) {
-        self.menu = None;
+    fn start_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
         self.editing = true;
         cx.notify();
     }
@@ -300,7 +300,7 @@ impl Picture {
     }
 
     fn on_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.close_menu(window, cx);
         self.board.palette = None;
         if !self.editing {
             window.focus(&self.focus, cx);
@@ -349,7 +349,7 @@ impl Picture {
         }
         match key {
             "escape" if self.menu.is_some() || self.board.palette.is_some() => {
-                self.menu = None;
+                self.close_menu(window, cx);
                 self.board.palette = None;
             }
             "escape" if self.board.picking => self.board.picking = false,
@@ -371,10 +371,10 @@ impl Picture {
     }
 
     fn run_menu(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.close_menu(window, cx);
         match action {
             MenuAction::Copy => self.copy(window, cx),
-            MenuAction::Edit => self.start_editing(cx),
+            MenuAction::Edit => self.start_editing(window, cx),
             MenuAction::Publish => self.publish(window, cx),
         }
         cx.notify();
@@ -442,7 +442,9 @@ impl Picture {
             .when(!self.editing, |bar| {
                 bar.child(
                     self.header_action("picture-edit", Icon::Edit, "Редактировать", &p)
-                        .on_click(cx.listener(|picture, _, _, cx| picture.start_editing(cx))),
+                        .on_click(
+                            cx.listener(|picture, _, window, cx| picture.start_editing(window, cx)),
+                        ),
                 )
             })
             .child(
@@ -624,10 +626,12 @@ impl Picture {
         }
         entries.push(entry(MenuAction::Publish, Icon::Upload, "Опубликовать"));
         Some(menu::context_menu(
-            "picture-menu",
-            MENU_KEY,
-            at,
-            entries,
+            menu::Menu {
+                id: "picture-menu",
+                key: MENU_KEY,
+                at,
+                entries,
+            },
             |picture: &mut Self, action, window, cx| picture.run_menu(action, window, cx),
             |picture: &mut Self, event: &MouseDownEvent, window, cx| {
                 if event.button != MouseButton::Right || picture.editing {

@@ -1,9 +1,11 @@
+use std::ops::Range;
 use std::time::Duration;
 
 use crate::edit::{Mix, Window};
 
 pub const CHANNELS: usize = 2;
 const FADE: Duration = Duration::from_millis(10);
+const MUTE_MARGIN: Duration = Duration::from_millis(500);
 
 fn mute_gain(at: Duration, mutes: &[Window]) -> f32 {
     let fade = FADE.as_secs_f32();
@@ -52,6 +54,30 @@ pub fn separate(
         .collect()
 }
 
+fn touched(mutes: &[Window], rate: u32, origin: Duration, frames: usize) -> Vec<Range<usize>> {
+    let frame_of = |at: Duration| {
+        let offset = at.saturating_sub(origin).as_secs_f64() * f64::from(rate);
+        (offset as usize).min(frames)
+    };
+    let mut ranges: Vec<Range<usize>> = mutes
+        .iter()
+        .map(|window| {
+            let start = frame_of(window.start.saturating_sub(MUTE_MARGIN));
+            start..frame_of(window.end.saturating_add(MUTE_MARGIN))
+        })
+        .filter(|range| !range.is_empty())
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
 fn blend(parts: &[(&[f32], f32)], rate: u32, origin: Duration, mutes: &[Window]) -> Vec<f32> {
     let length = parts
         .iter()
@@ -67,8 +93,10 @@ fn blend(parts: &[(&[f32], f32)], rate: u32, origin: Duration, mutes: &[Window])
             *sample += value * gain;
         }
     }
-    if !mutes.is_empty() {
-        for (frame, samples) in out.chunks_mut(CHANNELS).enumerate() {
+    for range in touched(mutes, rate, origin, length.div_ceil(CHANNELS)) {
+        let end = (range.end * CHANNELS).min(length);
+        let samples = &mut out[range.start * CHANNELS..end];
+        for (frame, samples) in range.zip(samples.chunks_mut(CHANNELS)) {
             let at = origin + Duration::from_secs_f64(frame as f64 / f64::from(rate));
             let gain = mute_gain(at, mutes);
             if gain < 1.0 {
@@ -171,6 +199,48 @@ mod tests {
         assert_eq!(at(100), 0.5);
         assert!(at(195) > 0.0 && at(195) < 0.5);
         assert_eq!(at(700), 0.5);
+    }
+
+    fn mute_every_frame(track: &[f32], origin: Duration, mutes: &[Window]) -> Vec<f32> {
+        let mut out = track.to_vec();
+        for (frame, samples) in out.chunks_mut(CHANNELS).enumerate() {
+            let at = origin + Duration::from_secs_f64(frame as f64 / f64::from(RATE));
+            let gain = mute_gain(at, mutes);
+            if gain < 1.0 {
+                samples.iter_mut().for_each(|sample| *sample *= gain);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn muting_only_near_the_windows_matches_muting_frame_by_frame() {
+        let window = |start: u64, end: u64| Window {
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(end),
+        };
+        let track: Vec<f32> = (0..20_001).map(|i| (i as f32 * 0.37).sin() * 0.9).collect();
+        for origin in [0, 700, 3_600_000, 90_000_000].map(Duration::from_millis) {
+            let base = origin.as_millis() as u64;
+            let sets = [
+                vec![],
+                vec![window(base + 200, base + 600)],
+                vec![window(base + 6000, base + 6100), window(base, base + 40)],
+                vec![
+                    window(base + 3000, base + 5000),
+                    window(base + 3500, base + 4000),
+                ],
+                vec![window(base + 9990, base + 30_000)],
+                vec![window(base + 40_000, base + 41_000)],
+                vec![window(0, 5), window(base + 1000, base + 1001)],
+            ];
+            for mutes in sets {
+                let tracks = [track.clone()];
+                let out = mixdown(&tracks, RATE, origin, &Mix::default(), &mutes);
+                let expected = mute_every_frame(&track, origin, &mutes);
+                assert_eq!(out, expected, "{origin:?} {mutes:?}");
+            }
+        }
     }
 
     #[test]

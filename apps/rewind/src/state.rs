@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,9 @@ use rewind_capture::{
     AudioControls, AudioLayout, Recorder, RecorderConfig, RecorderEvent, ReplayHealth, Stats,
     VideoCodec,
 };
-use rewind_config::{Codec, Command, Hotkey, MicMode, Paths, Settings, Store, Tracks};
+use rewind_config::{
+    Codec, Command, Corner, Hotkey, MicMode, Paths, Settings, StatsItem, StatsItems, Store, Tracks,
+};
 use rewind_hotkey::{HotkeyEvent, HotkeyService, is_held};
 use rewind_trace::{Traced, trace};
 
@@ -22,6 +24,7 @@ use crate::gallery::{self, GalleryItem};
 use crate::platform::{self, system};
 use crate::uploads::Uploads;
 use crate::watchdog::{self, Action, ReplayWatch};
+use crate::writer::Writer;
 
 const OFFER_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
@@ -183,7 +186,7 @@ pub mod msg {
 #[derive(Clone, Debug)]
 pub enum Signal {
     Hotkey(HotkeyEvent),
-    Recorder(RecorderEvent),
+    Recorder(u64, RecorderEvent),
     Program(rewind_capture::ProgramEvent),
     Caught(Hotkey),
     Camera,
@@ -224,10 +227,15 @@ struct MicGate {
 
 pub struct Rewind {
     pub settings: Settings,
-    store: Store,
+    settings_writer: Writer<Settings>,
     paths: Paths,
     recorder: Option<Recorder>,
     extras: Vec<(Screen, Recorder)>,
+    recorder_ids: Vec<(Option<Screen>, u64)>,
+    recorder_seq: u64,
+    saves: Saves,
+    guarded: gallery::Guarded,
+    copying: Vec<PathBuf>,
     pub screens: Vec<Screen>,
     recording_on: Option<Screen>,
     replay_target: Option<Screen>,
@@ -263,11 +271,10 @@ pub struct Rewind {
     pub uploads: Uploads,
     publish_next: bool,
     previewing: bool,
-    previews_tried: std::collections::HashSet<String>,
+    previews_tried: HashSet<String>,
     pub av1_encoder: bool,
     pub active_profile: Option<String>,
     active_process: Option<u32>,
-    copy_pending: usize,
     last_replay: Option<(PathBuf, std::time::Instant)>,
     pub snipping: bool,
     catcher: Option<rewind_hotkey::KeyCatcher>,
@@ -277,7 +284,7 @@ pub struct Rewind {
     style_task: Option<Task<()>>,
     moments: Option<rewind_nvbus::Moments>,
     pub moment_game: Option<String>,
-    moment_pending: std::collections::VecDeque<String>,
+    moment_process: Option<u32>,
     pub moment_clips: Vec<moments::MomentClip>,
     pub release: Option<crate::update::Release>,
     pub update_stage: crate::update::Stage,
@@ -286,6 +293,9 @@ pub struct Rewind {
 pub mod filters;
 pub mod moments;
 mod pictures;
+mod saves;
+
+use saves::{Save, Saves};
 
 impl EventEmitter<UiEvent> for Rewind {}
 
@@ -343,6 +353,17 @@ fn shown_differs(stats: &Stats, other: &Stats) -> bool {
     (stats.display_fps, stats.encoded_fps) != (other.display_fps, other.encoded_fps)
 }
 
+fn reads_recorder(item: StatsItem) -> bool {
+    matches!(
+        item,
+        StatsItem::Fps | StatsItem::Recording | StatsItem::Buffer | StatsItem::Dropped
+    )
+}
+
+fn needs_monitor(visible: bool, corner: Corner, items: &StatsItems) -> bool {
+    visible && corner != Corner::Off && items.shown.iter().copied().any(reads_recorder)
+}
+
 fn gate_of(settings: &Settings) -> MicGate {
     MicGate {
         mode: settings.audio.mic_mode,
@@ -352,7 +373,7 @@ fn gate_of(settings: &Settings) -> MicGate {
 
 impl Rewind {
     pub fn new(paths: Paths, signals: UnboundedSender<Signal>, cx: &mut Context<Self>) -> Self {
-        let youtube = YouTube::load(paths.youtube());
+        let youtube = YouTube::load(paths.youtube(), paths.logs());
         let paths_uploads = paths.uploads();
         let store = Store::new(paths.settings());
         rewind_trace::open(&paths.logs());
@@ -404,7 +425,9 @@ impl Rewind {
             gallery_scan: gallery::Scanner::default(),
             gallery_generation: 0,
             settings,
-            store,
+            settings_writer: Writer::start("rewind-settings", move |settings| {
+                store.save(&settings).traced(AREA, "save the settings").ok();
+            }),
             paths,
             recorder: None,
             controls,
@@ -435,11 +458,10 @@ impl Rewind {
             uploads: Uploads::load(&paths_uploads),
             publish_next: false,
             previewing: false,
-            previews_tried: std::collections::HashSet::new(),
+            previews_tried: HashSet::new(),
             av1_encoder: false,
             active_profile: None,
             active_process: None,
-            copy_pending: 0,
             last_replay: None,
             snipping: false,
             catcher: None,
@@ -449,15 +471,25 @@ impl Rewind {
             style_task: None,
             moments: None,
             moment_game: None,
-            moment_pending: std::collections::VecDeque::new(),
+            moment_process: None,
             moment_clips: Vec::new(),
             release: None,
             update_stage: crate::update::Stage::Idle,
             extras: Vec::new(),
+            recorder_ids: Vec::new(),
+            recorder_seq: 0,
+            saves: Saves::default(),
+            guarded: gallery::Guarded::default(),
+            copying: Vec::new(),
             screens: Vec::new(),
             recording_on: None,
             replay_target: None,
         };
+        cx.on_app_quit(|rewind, _| {
+            rewind.finish_saves();
+            async {}
+        })
+        .detach();
         rewind.restart_recorder();
         rewind.decorate_youtube_accounts(cx);
         rewind.start_ticker(cx);
@@ -506,12 +538,15 @@ impl Rewind {
 
     fn read_sensors(&mut self, cx: &mut Context<Self>) {
         let interface = &self.settings.interface;
-        let shown =
-            self.settings.stats_visible && interface.stats_corner != rewind_config::Corner::Off;
+        let shown = self.settings.stats_visible && interface.stats_corner != Corner::Off;
         let wanted = shown && interface.stats_items.needs_sensors();
         let frames = shown && interface.stats_items.needs_frames();
-        self.sensor_watch
-            .want(wanted, frames, &self.settings.files.gallery);
+        let demand = platform::sensors::Demand {
+            sensors: wanted,
+            network: shown && interface.stats_items.shows(StatsItem::Network),
+            frames,
+        };
+        self.sensor_watch.want(demand, &self.settings.files.gallery);
         self.sensors = if wanted {
             self.sensor_watch.reading()
         } else {
@@ -774,6 +809,7 @@ impl Rewind {
             .as_ref()
             .is_some_and(|recorder| *recorder.config() == config)
         {
+            self.update_monitor();
             return;
         }
         trace!(
@@ -783,17 +819,29 @@ impl Rewind {
             self.recorder.is_some()
         );
         self.recorder = None;
+        let id = self.name_recorder(None);
         let signals = self.signals.clone();
         let recorder = Recorder::start(
             config,
             self.controls.clone(),
             self.settings.replay_enabled,
             move |event| {
-                signals.unbounded_send(Signal::Recorder(event)).ok();
+                signals.unbounded_send(Signal::Recorder(id, event)).ok();
             },
         );
-        recorder.set_monitor(self.settings.stats_visible);
         self.recorder = Some(recorder);
+        self.update_monitor();
+    }
+
+    fn update_monitor(&self) {
+        let interface = &self.settings.interface;
+        if let Some(recorder) = &self.recorder {
+            recorder.set_monitor(needs_monitor(
+                self.settings.stats_visible,
+                interface.stats_corner,
+                &interface.stats_items,
+            ));
+        }
     }
 
     pub fn screen_choice(&self) -> bool {
@@ -825,6 +873,7 @@ impl Rewind {
             let recorder = match kept {
                 Some(index) => previous.swap_remove(index).1,
                 None => {
+                    let id = self.name_recorder(Some(screen));
                     let signals = self.signals.clone();
                     Recorder::start(
                         config,
@@ -838,7 +887,7 @@ impl Rewind {
                                     | RecorderEvent::RecordingStarted
                                     | RecorderEvent::RecordingSaved { .. }
                             ) {
-                                signals.unbounded_send(Signal::Recorder(event)).ok();
+                                signals.unbounded_send(Signal::Recorder(id, event)).ok();
                             }
                         },
                     )
@@ -865,11 +914,31 @@ impl Rewind {
         self.extra(screen).or(self.recorder.as_ref())
     }
 
+    fn name_recorder(&mut self, screen: Option<Screen>) -> u64 {
+        self.recorder_seq += 1;
+        self.recorder_ids.retain(|(place, _)| *place != screen);
+        self.recorder_ids.push((screen, self.recorder_seq));
+        self.recorder_seq
+    }
+
+    fn expect_save(&mut self, screen: Option<Screen>, save: Save, files: usize) {
+        let place = screen.filter(|_| self.extra(screen).is_some());
+        let known = self.recorder_ids.iter().find(|(known, _)| *known == place);
+        if let Some((_, id)) = known {
+            self.saves
+                .expect(*id, save, files, std::time::Instant::now());
+        }
+    }
+
     fn save(&self) {
-        self.store
-            .save(&self.settings)
-            .traced(AREA, "save the settings")
-            .ok();
+        self.settings_writer.save(self.settings.clone());
+        if self.update_stage == crate::update::Stage::Downloading {
+            self.finish_saves();
+        }
+    }
+
+    pub fn finish_saves(&self) {
+        self.settings_writer.drain();
     }
 
     pub fn change(&mut self, apply: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -1005,7 +1074,7 @@ impl Rewind {
                 self.taken = taken;
                 cx.notify();
             }
-            Signal::Recorder(event) => self.on_recorder(event, cx),
+            Signal::Recorder(id, event) => self.on_recorder(id, event, cx),
             Signal::Program(event) => self.on_program(event, cx),
             Signal::Caught(hotkey) => {
                 if self.capturing.is_some() {
@@ -1019,9 +1088,12 @@ impl Rewind {
                 cx.emit(UiEvent::ShowOverlay)
             }
             Signal::Quit => {
-                self.sensor_watch
-                    .want(false, false, &self.settings.files.gallery);
+                self.sensor_watch.want(
+                    platform::sensors::Demand::default(),
+                    &self.settings.files.gallery,
+                );
                 platform::frames::want(false);
+                self.finish_saves();
                 cx.quit()
             }
         }
@@ -1219,17 +1291,19 @@ impl Rewind {
 
     fn copy_snip(&mut self, width: u32, height: u32, mut pixels: Vec<u8>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let png = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    let bitmap = platform::clipboard::dib_of_bgra(&pixels, width, height);
                     for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                     }
                     crate::views::picture::encode_png(pixels, width, height)
+                        .map(|png| platform::clipboard::copy_bitmap(&bitmap, &png))
                 })
                 .await;
-            this.update(cx, |rewind, cx| match png {
-                Ok(png) => rewind.copy_image(PathBuf::new(), Some(png), cx),
+            this.update(cx, |rewind, cx| match outcome {
+                Ok(copied) => rewind.report_copy(copied, cx),
                 Err(_) => rewind.show_toast(Icon::Screenshot, msg::SNIP_FAILED, None, true, cx),
             })
             .ok();
@@ -1294,7 +1368,7 @@ impl Rewind {
         if !started {
             return;
         }
-        self.copy_pending += 1;
+        self.expect_save(None, Save::Copy, 1);
         self.show_toast(
             Icon::Copy,
             crate::clip_share::text::PREPARING,
@@ -1306,12 +1380,18 @@ impl Rewind {
 
     fn share_saved_clip(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let target = self.settings.sharing.quick;
+        self.copying.push(path.clone());
+        self.guard_files();
         cx.spawn(async move |this, cx| {
+            let source = path.clone();
             let outcome = cx
                 .background_executor()
-                .spawn(async move { crate::clip_share::share_clip(&path, None, target, &|_| {}) })
+                .spawn(async move { crate::clip_share::share_clip(&source, None, target, &|_| {}) })
                 .await;
             this.update(cx, |rewind, cx| {
+                if let Some(index) = rewind.copying.iter().position(|copied| *copied == path) {
+                    rewind.copying.swap_remove(index);
+                }
                 let (title, detail, error) = crate::clip_share::outcome_toast(target, &outcome);
                 rewind.show_toast(Icon::Copy, title, detail, error, cx);
             })
@@ -1370,10 +1450,14 @@ impl Rewind {
     }
 
     pub fn save_replay_ranges(&mut self, ranges: Vec<(i64, i64)>, cx: &mut Context<Self>) {
-        let started = self
-            .recorder_on(self.replay_target)
-            .is_some_and(|recorder| recorder.save_replay_ranges(ranges, true));
-        if started {
+        let started = self.recorder_on(self.replay_target).and_then(|recorder| {
+            let files = recorder
+                .replay_window()
+                .map_or(0, |window| saves::files_from(&ranges, window.start));
+            recorder.save_replay_ranges(ranges, true).then_some(files)
+        });
+        if let Some(files) = started {
+            self.expect_save(self.replay_target, Save::Replay, files);
             self.replay_save_started(cx);
         }
     }
@@ -1410,9 +1494,7 @@ impl Rewind {
     pub fn toggle_stats(&mut self, cx: &mut Context<Self>) {
         let visible = !self.settings.stats_visible;
         self.change(|settings| settings.stats_visible = visible, cx);
-        if let Some(recorder) = &self.recorder {
-            recorder.set_monitor(visible);
-        }
+        self.update_monitor();
     }
 
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
@@ -1497,6 +1579,7 @@ impl Rewind {
             return;
         }
         if recorder.save_replay() {
+            self.expect_save(self.replay_target, Save::Replay, 1);
             self.replay_save_started(cx);
         }
     }
@@ -1507,24 +1590,20 @@ impl Rewind {
         }
     }
 
-    fn on_recorder(&mut self, event: RecorderEvent, cx: &mut Context<Self>) {
+    fn on_recorder(&mut self, id: u64, event: RecorderEvent, cx: &mut Context<Self>) {
         let notifications = self.settings.notifications.clone();
         match event {
             RecorderEvent::Encoder(name) => {
                 self.encoder = Some(name);
                 self.last_error = None;
             }
-            RecorderEvent::ReplaySaved { path, thumbnail } if !self.moment_pending.is_empty() => {
+            RecorderEvent::ReplaySaved { path, thumbnail } => {
                 self.after_save(cx);
-                self.moment_saved(path, thumbnail, cx);
-            }
-            RecorderEvent::ReplaySaved { path, .. } if self.copy_pending > 0 => {
-                self.copy_pending -= 1;
-                self.after_save(cx);
-                self.share_saved_clip(path, cx);
-            }
-            RecorderEvent::ReplaySaved { path, .. } => {
-                self.after_save(cx);
+                match self.saves.saved(id, std::time::Instant::now()) {
+                    Save::Moment(name) => return self.moment_saved(name, path, thumbnail, cx),
+                    Save::Copy => return self.share_saved_clip(path, cx),
+                    Save::Replay => {}
+                }
                 let offer = self.settings.youtube.offer_upload;
                 if offer {
                     self.last_replay = Some((path.clone(), std::time::Instant::now()));
@@ -1545,9 +1624,9 @@ impl Rewind {
                 }
             }
             RecorderEvent::ReplayFailed(reason) => {
-                self.copy_pending = 0;
-                self.moment_pending.clear();
-                self.replay_toast = None;
+                if self.saves.failed(id) == Save::Replay {
+                    self.replay_toast = None;
+                }
                 self.log(&msg::capture_failed(&reason));
                 self.toast(Icon::Close, msg::REPLAY_SAVE_FAILED, Some(reason), true, cx);
             }
@@ -1642,9 +1721,7 @@ impl Rewind {
     }
 
     pub fn forget_thumbnail(&self, clip: &Path) {
-        if let Some(thumbnail) = gallery::thumbnail_path(&self.paths.thumbnails(), clip) {
-            std::fs::remove_file(thumbnail).ok();
-        }
+        gallery::remove_thumbnail(&self.paths.thumbnails(), clip);
     }
 
     pub fn uploading(&self, path: &Path) -> bool {
@@ -1655,26 +1732,39 @@ impl Rewind {
             .any(|task| task.state.is_active() && task.source == path)
     }
 
+    pub fn guard_files(&self) {
+        self.guarded.replace(
+            self.youtube
+                .files_in_use()
+                .chain(self.shares.keys())
+                .chain(&self.copying)
+                .map(PathBuf::as_path),
+        );
+    }
+
     pub fn delete_clips(&mut self, clips: Vec<PathBuf>, cx: &mut Context<Self>) {
         let (busy, doomed): (Vec<PathBuf>, Vec<PathBuf>) =
             clips.into_iter().partition(|clip| self.uploading(clip));
         let attempted = doomed.len();
+        let thumbnails = self.paths.thumbnails();
         cx.spawn(async move |this, cx| {
             let gone = cx
                 .background_executor()
                 .spawn(async move {
                     platform::shell::trash(&doomed);
-                    doomed
-                        .into_iter()
-                        .filter(|clip| !clip.exists())
-                        .collect::<Vec<_>>()
+                    let gone: Vec<PathBuf> =
+                        doomed.into_iter().filter(|clip| !clip.exists()).collect();
+                    for clip in &gone {
+                        gallery::remove_thumbnail(&thumbnails, clip);
+                    }
+                    gone
                 })
                 .await;
             this.update(cx, |rewind, cx| {
-                for clip in &gone {
-                    rewind.forget_thumbnail(clip);
-                }
-                rewind.gallery.retain(|item| !gone.contains(&item.path));
+                let deleted: HashSet<&Path> = gone.iter().map(PathBuf::as_path).collect();
+                rewind
+                    .gallery
+                    .retain(|item| !deleted.contains(item.path.as_path()));
                 rewind.gallery_generation += 1;
                 let held = attempted - gone.len();
                 let detail = Some(if held > 0 && !gone.is_empty() {
@@ -1725,13 +1815,15 @@ impl Rewind {
         let gallery_dir = self.settings.files.gallery.clone();
         let thumbnails = self.paths.thumbnails();
         let cache = self.gallery_cache.clone();
+        let guarded = self.guarded.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
+            this.update(cx, |rewind, _| rewind.guard_files()).ok();
             let items = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(limit) = limit {
-                        gallery::enforce_limit(&gallery_dir, &thumbnails, limit);
+                        gallery::enforce_limit(&gallery_dir, &thumbnails, limit, &guarded);
                     }
                     gallery::scan(&gallery_dir, &thumbnails, &mut cache.lock())
                 })
@@ -1975,6 +2067,32 @@ mod tests {
             ..shown
         };
         assert!(shown_differs(&shown, &stalled));
+    }
+
+    #[test]
+    fn the_capture_runs_for_statistics_only_when_a_shown_item_reads_it() {
+        let items = |shown: &[StatsItem]| StatsItems {
+            shown: shown.to_vec(),
+        };
+        let corner = Corner::TopRight;
+        assert!(needs_monitor(true, corner, &StatsItems::default()));
+        assert!(!needs_monitor(false, corner, &StatsItems::default()));
+        assert!(!needs_monitor(true, Corner::Off, &StatsItems::default()));
+        assert!(!needs_monitor(true, corner, &items(&[])));
+        let reading: Vec<StatsItem> = StatsItem::ALL
+            .iter()
+            .copied()
+            .filter(|item| needs_monitor(true, corner, &items(&[*item, StatsItem::Clock])))
+            .collect();
+        assert_eq!(
+            reading,
+            [
+                StatsItem::Fps,
+                StatsItem::Recording,
+                StatsItem::Buffer,
+                StatsItem::Dropped
+            ]
+        );
     }
 
     #[test]

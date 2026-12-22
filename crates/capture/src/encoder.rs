@@ -59,7 +59,13 @@ pub struct Encoder {
     frame_duration: i64,
     inputs: std::collections::VecDeque<i64>,
     format: VideoFormat,
+    announced: bool,
     pub name: String,
+}
+
+pub enum Output {
+    Format(VideoFormat),
+    Packet(Packet),
 }
 
 pub fn pack(high: u32, low: u32) -> u64 {
@@ -231,6 +237,7 @@ impl Encoder {
                 bitrate,
                 sequence_header: Vec::new(),
             },
+            announced: false,
             name,
         };
         encoder.read_sequence_header();
@@ -246,7 +253,7 @@ impl Encoder {
         texture: &ID3D11Texture2D,
         pts: i64,
         force_keyframe: bool,
-        sink: &mut impl FnMut(Packet),
+        sink: &mut impl FnMut(Output),
     ) -> Result<bool> {
         self.pump(sink)?;
         if self.events.is_some() && self.pending_input == 0 {
@@ -285,11 +292,11 @@ impl Encoder {
         self.inputs.is_empty() && self.ready()
     }
 
-    pub fn poll(&mut self, sink: &mut impl FnMut(Packet)) -> Result<()> {
+    pub fn poll(&mut self, sink: &mut impl FnMut(Output)) -> Result<()> {
         self.pump(sink)
     }
 
-    fn pump(&mut self, sink: &mut impl FnMut(Packet)) -> Result<()> {
+    fn pump(&mut self, sink: &mut impl FnMut(Output)) -> Result<()> {
         while let Some(kind) = self.next_event()? {
             if kind == METransformNeedInput.0 as u32 {
                 self.pending_input += 1;
@@ -321,7 +328,7 @@ impl Encoder {
         Ok(Some(sample))
     }
 
-    fn drain_one(&mut self, sink: &mut impl FnMut(Packet)) -> Result<bool> {
+    fn drain_one(&mut self, sink: &mut impl FnMut(Output)) -> Result<bool> {
         let mut output = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
             pSample: ManuallyDrop::new(self.output_sample()?),
@@ -356,7 +363,13 @@ impl Encoder {
                 self.format.sequence_header = parameter_sets(self.format.codec, &packet.data);
             }
         }
-        sink(packet);
+        if !self.announced
+            && let Some(format) = self.format()
+        {
+            self.announced = true;
+            sink(Output::Format(format));
+        }
+        sink(Output::Packet(packet));
         Ok(true)
     }
 

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use crate::theme::{
 };
 use crate::ui::images::Images;
 use crate::ui::input::{InputEvent, TextInput};
-use crate::ui::strong;
+use crate::ui::{Avatar, strong};
 use crate::views::editor::{Closed, Editor};
 use crate::views::filters::{packed, steer_key};
 use crate::views::gallery_pick::Picking;
@@ -137,6 +137,7 @@ pub type HistoryKey = (u64, u64, usize, usize);
 pub type HistoryRow = (youtube::HistoryEntry, Option<PathBuf>, bool);
 pub type UploadKey = (usize, Option<String>, bool);
 pub type UploadRow = (crate::uploads::Upload, Option<PathBuf>, Option<u64>);
+pub type VideoFiles = (Option<PathBuf>, Option<PathBuf>);
 pub type ShotFiles = (Option<PathBuf>, Option<PathBuf>, Option<u64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,6 +239,7 @@ pub struct Overlay {
     pub gallery_offset: usize,
     pub menu: Option<ClipMenu>,
     pub confirm_delete: Option<Vec<PathBuf>>,
+    pub confirm_retry: Option<String>,
     pub picking: Picking,
     pub youtube_scroll: gpui::ScrollHandle,
     pub sharing_scroll: gpui::ScrollHandle,
@@ -245,6 +247,7 @@ pub struct Overlay {
     pub published: Option<Published>,
     pub published_edit: PublishedEdit,
     pub viewer_from_home: bool,
+    viewed_index: usize,
     viewer: Option<(Entity<Editor>, Subscription)>,
     photo: Option<(Entity<Picture>, Subscription)>,
     signing_in: bool,
@@ -263,6 +266,8 @@ pub struct Overlay {
     pub history_rows: Memo<HistoryKey, Rc<Vec<HistoryRow>>>,
     pub upload_rows: Memo<UploadKey, Rc<Vec<UploadRow>>>,
     pub shot_files: Memo<(String, bool), ShotFiles>,
+    pub video_files: Memo<String, VideoFiles>,
+    pub faces: Memo<(), Rc<Vec<Avatar>>>,
     pub free_space: Memo<PathBuf, Option<u64>>,
     pub profile_candidate: Memo<usize, Option<(String, String)>>,
     images: Entity<Images>,
@@ -293,6 +298,8 @@ impl Overlay {
                 },
             ),
             cx.observe_in(&state, window, |overlay, state, window, cx| {
+                overlay.video_files.clear();
+                overlay.faces.clear();
                 overlay.sync_replay_input(window, cx);
                 overlay.refresh_thumbnail(window, cx);
                 let captured = shown_in_capture(state.read(cx));
@@ -382,6 +389,7 @@ impl Overlay {
             gallery_offset: 0,
             menu: None,
             confirm_delete: None,
+            confirm_retry: None,
             picking: Picking::default(),
             youtube_scroll: gpui::ScrollHandle::new(),
             sharing_scroll: gpui::ScrollHandle::new(),
@@ -389,6 +397,7 @@ impl Overlay {
             published: None,
             published_edit,
             viewer_from_home: false,
+            viewed_index: 0,
             viewer: None,
             photo: None,
             signing_in: false,
@@ -399,11 +408,23 @@ impl Overlay {
             history_rows: Memo::default(),
             upload_rows: Memo::default(),
             shot_files: Memo::default(),
+            video_files: Memo::default(),
+            faces: Memo::default(),
             free_space: Memo::default(),
             profile_candidate: Memo::default(),
             images: Images::new(IMAGES_SHOWN, cx),
             _subscriptions: subscriptions,
         }
+    }
+
+    fn is_typing(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.published_edit.title,
+            &self.published_edit.description,
+            &self.replay_input,
+        ]
+        .iter()
+        .any(|input| input.read(cx).is_focused(window))
     }
 
     fn commit_replay_input(&mut self, cx: &mut Context<Self>) {
@@ -445,6 +466,8 @@ impl Overlay {
         self.history_rows.clear();
         self.upload_rows.clear();
         self.shot_files.clear();
+        self.video_files.clear();
+        self.faces.clear();
         self.free_space.clear();
         self.profile_candidate.clear();
         self.picking.forget();
@@ -498,6 +521,7 @@ impl Overlay {
         self.picking.cancel();
         self.clear_selection(cx);
         self.confirm_delete = None;
+        self.confirm_retry = None;
         self.close_viewer(window, cx);
         window.focus(&self.focus, cx);
         self.state.update(cx, |rewind, cx| {
@@ -592,9 +616,10 @@ impl Overlay {
             return (None, None);
         }
         if self.viewer_from_home {
-            return neighbors(&self.state.read(cx).gallery, &path);
+            return neighbors(&self.state.read(cx).gallery, &path, &mut self.viewed_index);
         }
-        neighbors(&self.arranged_gallery(cx).0, &path)
+        let items = self.arranged_gallery(cx).0;
+        neighbors(&items, &path, &mut self.viewed_index)
     }
 
     pub fn show_item(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,10 +708,12 @@ impl Overlay {
         }
         if self.menu.is_some()
             || self.confirm_delete.is_some()
+            || self.confirm_retry.is_some()
             || self.published_edit.confirm_delete
         {
             self.close_menu(window, cx);
             self.confirm_delete = None;
+            self.confirm_retry = None;
             self.published_edit.confirm_delete = false;
             cx.notify();
             return true;
@@ -867,7 +894,9 @@ impl Overlay {
             if editor.read(cx).is_typing(window, cx) {
                 return;
             }
-            if editor.update(cx, |editor, cx| editor.shortcut(&event.keystroke.key, cx)) {
+            if !self.is_typing(window, cx)
+                && editor.update(cx, |editor, cx| editor.shortcut(event, window, cx))
+            {
                 cx.stop_propagation();
                 return;
             }
@@ -895,6 +924,12 @@ impl Overlay {
         }
         if event.keystroke.key == "escape" {
             if self.dismiss_modal(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if let Some((editor, _)) = &self.viewer
+                && editor.update(cx, |editor, cx| editor.leave_fullscreen(cx))
+            {
                 cx.stop_propagation();
                 return;
             }
@@ -1057,8 +1092,17 @@ impl Focusable for Overlay {
     }
 }
 
-fn neighbors(items: &[GalleryItem], path: &PathBuf) -> (Option<PathBuf>, Option<PathBuf>) {
-    let Some(index) = items.iter().position(|item| item.path == *path) else {
+fn neighbors(
+    items: &[GalleryItem],
+    path: &Path,
+    seen: &mut usize,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let index = if items.get(*seen).is_some_and(|item| item.path == path) {
+        *seen
+    } else if let Some(index) = items.iter().position(|item| item.path == path) {
+        *seen = index;
+        index
+    } else {
         return (None, None);
     };
     (
@@ -1117,8 +1161,7 @@ impl Render for Overlay {
         let top = *self.stack.last().unwrap_or(&Page::Home);
         let appear = eased(motion::running(ENTER, cx), DECELERATE).unwrap_or(1.0);
         let back = motion::value(BACK, cx);
-        let mut layers: Vec<AnyElement> = Vec::with_capacity(1);
-        layers.push(self.layer(top, appear, back, window, cx));
+        let layers = vec![self.layer(top, appear, back, window, cx)];
 
         if hidden {
             self.forget_views();
@@ -1130,20 +1173,31 @@ impl Render for Overlay {
             (None, Some((picture, _))) => Some(picture.clone().into_any_element()),
             (None, None) => None,
         };
+        let fullscreen = self
+            .viewer
+            .as_ref()
+            .is_some_and(|(editor, _)| editor.read(cx).is_fullscreen());
         let viewer = content.map(|content| {
             div()
                 .id("viewer")
                 .absolute()
-                .top(px(VIEWER_MARGIN))
-                .bottom(px(VIEWER_MARGIN))
-                .left(px(PANEL_WIDTH + VIEWER_MARGIN))
-                .right(px(VIEWER_MARGIN))
+                .map(|viewer| {
+                    if fullscreen {
+                        viewer.inset_0()
+                    } else {
+                        viewer
+                            .top(px(VIEWER_MARGIN))
+                            .bottom(px(VIEWER_MARGIN))
+                            .left(px(PANEL_WIDTH + VIEWER_MARGIN))
+                            .right(px(VIEWER_MARGIN))
+                            .shadow(p.toast_shadow())
+                    }
+                })
                 .opacity(shown * viewer_in)
-                .shadow(p.toast_shadow())
                 .occlude()
                 .child(content)
         });
-        let (before, after) = if viewer.is_some() {
+        let (before, after) = if viewer.is_some() && !fullscreen {
             self.viewer_neighbors(cx)
         } else {
             (None, None)
@@ -1179,8 +1233,14 @@ impl Render for Overlay {
                 .right(px((VIEWER_MARGIN - STEP_SIZE) / 2.0))
                 .tooltip(crate::ui::Tooltip::text("Следующий"))
         });
+        let (viewer, cover) = if fullscreen {
+            (None, viewer)
+        } else {
+            (viewer, None)
+        };
         let menu = self.menu_layer(window, cx);
         let confirm = self.delete_layer(cx);
+        let confirm_retry = self.retry_layer(cx);
         let youtube_confirm = self.youtube_delete_layer(cx);
         let replay_pick = self.replay_pick_layer(cx);
         let sign_in = self.sign_in_layer(window, cx);
@@ -1267,9 +1327,10 @@ impl Render for Overlay {
             .child(
                 div()
                     .id("panel")
-                    .when(self.panel_hidden && self.steers(cx), |panel| {
-                        panel.invisible()
-                    })
+                    .when(
+                        fullscreen || self.panel_hidden && self.steers(cx),
+                        |panel| panel.invisible(),
+                    )
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -1281,9 +1342,11 @@ impl Render for Overlay {
                     .occlude()
                     .children(layers),
             )
+            .children(cover)
             .children(picker_backdrop)
             .children(menu)
             .children(confirm)
+            .children(confirm_retry)
             .children(youtube_confirm)
             .children(replay_pick)
             .children(sign_in)
@@ -1377,6 +1440,39 @@ mod tests {
         memo.clear();
         assert_eq!(read(&mut memo, 2), 20);
         assert_eq!(runs, 3);
+    }
+
+    #[test]
+    fn neighbors_follow_the_viewed_clip_wherever_it_moves() {
+        let clip = |name: &str| GalleryItem {
+            game: String::new(),
+            path: PathBuf::from(name),
+            preview: None,
+            duration: None,
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            size: 0,
+        };
+        let plain = |items: &[GalleryItem], path: &Path| {
+            let Some(index) = items.iter().position(|item| item.path == path) else {
+                return (None, None);
+            };
+            (
+                index
+                    .checked_sub(1)
+                    .map(|before| items[before].path.clone()),
+                items.get(index + 1).map(|item| item.path.clone()),
+            )
+        };
+        let long = ["a", "b", "c", "d"].map(clip);
+        let turned = ["d", "c", "b", "a"].map(clip);
+        let short = ["b"].map(clip);
+        let mut seen = 0;
+        for items in [&long[..], &turned, &short, &[], &long] {
+            for name in ["c", "c", "a", "d", "b", "gone"] {
+                let path = Path::new(name);
+                assert_eq!(neighbors(items, path, &mut seen), plain(items, path));
+            }
+        }
     }
 
     #[test]

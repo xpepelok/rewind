@@ -187,6 +187,10 @@ pub struct Machine {
     wanted: Option<Mode>,
     restoring: Option<VecDeque<StyleLayer>>,
     restored: i32,
+    resets: u32,
+    applying: Vec<StyleLayer>,
+    interrupted: Option<Vec<StyleLayer>>,
+    resumed: bool,
     close_after: bool,
 }
 
@@ -228,7 +232,11 @@ impl Machine {
                     ..State::default()
                 };
                 self.wanted = None;
-                self.restoring = None;
+                self.resets = 0;
+                if self.restoring.take().is_some() && !self.resumed {
+                    self.interrupted = Some(std::mem::take(&mut self.applying));
+                }
+                self.close_after = false;
                 vec![Request::Features, Request::Process]
             }
             Incoming::AddControl {
@@ -276,6 +284,51 @@ impl Machine {
             keep_filters: true,
             pause: mode == Mode::Photo,
         }]
+    }
+
+    fn reset_stack(&mut self) -> Vec<Request> {
+        self.resets += 1;
+        vec![Request::ResetStack]
+    }
+
+    fn apply(&mut self, style: Vec<StyleLayer>) -> Vec<Request> {
+        self.applying.clone_from(&style);
+        self.restoring = Some(style.into());
+        self.state.restoring = true;
+        self.restored = 0;
+        if self.state.mode != Mode::Off {
+            if self.state.filters.is_empty() {
+                vec![Request::Filters]
+            } else {
+                self.reset_stack()
+            }
+        } else if self.resumed && self.wanted.is_some_and(|wanted| wanted != Mode::Off) {
+            Vec::new()
+        } else {
+            self.close_after = true;
+            self.open(Mode::Filters)
+        }
+    }
+
+    fn resume(&mut self) -> Vec<Request> {
+        let ready = self.state.features.is_some_and(|features| features.filters)
+            && !self.state.path.is_empty();
+        let Some(style) = self.interrupted.take_if(|_| ready) else {
+            return Vec::new();
+        };
+        self.resumed = true;
+        self.apply(style)
+    }
+
+    fn clear(&mut self) -> Vec<Request> {
+        self.interrupted = None;
+        self.restoring = None;
+        self.state.restoring = false;
+        let mut requests = self.reset_stack();
+        if std::mem::take(&mut self.close_after) {
+            requests.extend(self.open(Mode::Off));
+        }
+        requests
     }
 
     fn slot_for_new(&self) -> i32 {
@@ -352,7 +405,10 @@ impl Machine {
             return Vec::new();
         }
         match command {
-            Command::Open(mode) => self.open(mode),
+            Command::Open(mode) => {
+                self.close_after = false;
+                self.open(mode)
+            }
             Command::Close => self.open(Mode::Off),
             Command::Add(filter) => vec![Request::SetFilter {
                 filter,
@@ -404,19 +460,11 @@ impl Machine {
                 .get(index)
                 .map(|layer| vec![Request::ResetFilter { slot: layer.slot }])
                 .unwrap_or_default(),
-            Command::Clear => vec![Request::ResetStack],
+            Command::Clear => self.clear(),
             Command::Apply(style) => {
-                self.restoring = Some(style.into());
-                self.state.restoring = true;
-                self.restored = 0;
-                if self.state.mode == Mode::Off {
-                    self.close_after = true;
-                    self.open(Mode::Filters)
-                } else if self.state.filters.is_empty() {
-                    vec![Request::Filters]
-                } else {
-                    vec![Request::ResetStack]
-                }
+                self.interrupted = None;
+                self.resumed = false;
+                self.apply(style)
             }
             Command::Fov(value) => {
                 if let Some(span) = &mut self.state.fov {
@@ -489,14 +537,14 @@ impl Machine {
                     photo: sdk,
                     filters,
                 });
-                Vec::new()
+                self.resume()
             }
             Response::Process { id, path } => {
                 if id != 0 {
                     self.state.process = id;
                 }
                 self.state.path = path;
-                Vec::new()
+                self.resume()
             }
             Response::Enabled(code) => {
                 let Some(wanted) = self.wanted.take() else {
@@ -520,6 +568,7 @@ impl Machine {
                     Mode::Filters
                 };
                 self.state.error = None;
+                self.resets = 0;
                 let mut requests = vec![Request::Filters];
                 if self.restoring.is_none() {
                     requests.push(Request::Stack);
@@ -539,14 +588,19 @@ impl Machine {
             Response::Filters(list) => {
                 self.state.filters = list;
                 if self.restoring.is_some() {
-                    vec![Request::ResetStack]
+                    self.restoring = Some(self.applying.clone().into());
+                    self.reset_stack()
                 } else {
                     Vec::new()
                 }
             }
             Response::StackReset(code) => {
                 self.fail(code);
+                self.resets = self.resets.saturating_sub(1);
                 if self.restoring.is_some() {
+                    if self.resets > 0 {
+                        return Vec::new();
+                    }
                     self.restored = 0;
                     self.restore_next()
                 } else {
@@ -565,6 +619,9 @@ impl Machine {
             } => {
                 self.fail(code);
                 if self.restoring.is_some() {
+                    if self.resets > 0 {
+                        return Vec::new();
+                    }
                     self.restored_layer(properties.as_ref())
                 } else {
                     vec![Request::Stack]
@@ -1111,6 +1168,205 @@ mod tests {
         assert!(machine.state().present);
         assert_eq!(machine.state().mode, Mode::Off);
         assert!(machine.state().layers.is_empty());
+    }
+
+    #[test]
+    fn a_restart_during_a_style_from_outside_does_not_close_a_later_session() {
+        let style = vec![StyleLayer {
+            filter: "Sharpen.fx".to_owned(),
+            values: Vec::new(),
+        }];
+        let mut machine = present();
+        machine.command(Command::Apply(style.clone()));
+        machine.incoming(&Incoming::Ready { counter: 2 });
+        machine.command(Command::Open(Mode::Filters));
+        machine.response(Response::Enabled(status::OK_FILTERS_ONLY));
+        machine.response(Response::Filters(filters()));
+        machine.command(Command::Apply(style));
+        machine.response(Response::StackReset(status::OK));
+        let last = machine.response(Response::FilterSet {
+            status: status::OK,
+            slot: 0,
+            properties: Some(properties(SHARPEN, 0.5)),
+        });
+        assert_eq!(last, [Request::Stack]);
+        assert_eq!(machine.state().mode, Mode::Filters);
+    }
+
+    fn plain(filters: &[&str]) -> Vec<StyleLayer> {
+        filters
+            .iter()
+            .map(|filter| StyleLayer {
+                filter: file_name(filter).to_owned(),
+                values: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn set(id: &str, slot: i32) -> Response {
+        Response::FilterSet {
+            status: status::OK,
+            slot,
+            properties: Some(properties(id, 0.5)),
+        }
+    }
+
+    fn asks(id: &str, slot: i32) -> Request {
+        Request::SetFilter {
+            filter: id.to_owned(),
+            slot,
+        }
+    }
+
+    #[test]
+    fn a_second_style_waits_for_its_own_reset_and_keeps_every_filter() {
+        let mut machine = opened();
+        machine.command(Command::Apply(plain(&[VIGNETTE, SHARPEN])));
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [asks(VIGNETTE, 0)]
+        );
+        assert_eq!(
+            machine.command(Command::Apply(plain(&[SHARPEN, VIGNETTE]))),
+            [Request::ResetStack]
+        );
+        assert!(machine.response(set(VIGNETTE, 0)).is_empty());
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [asks(SHARPEN, 0)]
+        );
+        assert_eq!(machine.response(set(SHARPEN, 0)), [asks(VIGNETTE, 1)]);
+        assert_eq!(machine.response(set(VIGNETTE, 1)), [Request::Stack]);
+        assert!(!machine.state().restoring);
+    }
+
+    #[test]
+    fn only_the_last_of_several_resets_starts_the_style() {
+        let mut machine = opened();
+        machine.command(Command::Clear);
+        machine.command(Command::Apply(plain(&[VIGNETTE])));
+        machine.command(Command::Apply(plain(&[SHARPEN])));
+        assert!(
+            machine
+                .response(Response::StackReset(status::OK))
+                .is_empty()
+        );
+        assert!(
+            machine
+                .response(Response::StackReset(status::OK))
+                .is_empty()
+        );
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [asks(SHARPEN, 0)]
+        );
+        assert_eq!(machine.response(set(SHARPEN, 0)), [Request::Stack]);
+        machine.command(Command::Clear);
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [Request::Stack]
+        );
+    }
+
+    #[test]
+    fn clearing_during_a_style_keeps_its_filters_away() {
+        let mut machine = opened();
+        machine.command(Command::Apply(plain(&[SHARPEN, VIGNETTE])));
+        machine.response(Response::StackReset(status::OK));
+        assert_eq!(machine.command(Command::Clear), [Request::ResetStack]);
+        assert!(!machine.state().restoring);
+        assert_eq!(machine.response(set(SHARPEN, 0)), [Request::Stack]);
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [Request::Stack]
+        );
+    }
+
+    #[test]
+    fn opening_the_filters_during_a_style_keeps_every_layer_and_the_session() {
+        let mut machine = opened();
+        machine.command(Command::Apply(plain(&[SHARPEN, VIGNETTE])));
+        machine.response(Response::StackReset(status::OK));
+        machine.response(set(SHARPEN, 0));
+        machine.command(Command::Open(Mode::Filters));
+        machine.response(Response::Enabled(status::OK));
+        assert_eq!(
+            machine.response(Response::Filters(filters())),
+            [Request::ResetStack]
+        );
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [asks(SHARPEN, 0)]
+        );
+        assert_eq!(machine.response(set(SHARPEN, 0)), [asks(VIGNETTE, 1)]);
+        assert_eq!(machine.response(set(VIGNETTE, 1)), [Request::Stack]);
+        assert_eq!(machine.state().mode, Mode::Filters);
+    }
+
+    fn introduce(machine: &mut Machine) -> Vec<Request> {
+        assert!(
+            machine
+                .response(Response::Features {
+                    sdk: false,
+                    filters: true,
+                    restyle: false,
+                })
+                .is_empty()
+        );
+        machine.response(Response::Process {
+            id: 42,
+            path: "C:\\game.exe".to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_style_cut_off_by_a_camera_restart_is_applied_once_more() {
+        let enable = Request::Enable {
+            on: true,
+            keep_filters: true,
+            pause: false,
+        };
+        let mut machine = opened();
+        machine.command(Command::Apply(plain(&[VIGNETTE, SHARPEN])));
+        machine.response(Response::StackReset(status::OK));
+        machine.response(set(VIGNETTE, 0));
+        machine.incoming(&Incoming::Ready { counter: 2 });
+        assert_eq!(introduce(&mut machine), [enable]);
+        machine.response(Response::Enabled(status::OK_FILTERS_ONLY));
+        machine.response(Response::Filters(filters()));
+        assert_eq!(
+            machine.response(Response::StackReset(status::OK)),
+            [asks(VIGNETTE, 0)]
+        );
+        machine.incoming(&Incoming::Ready { counter: 3 });
+        assert!(introduce(&mut machine).is_empty());
+    }
+
+    #[test]
+    fn a_resumed_style_joins_a_session_the_user_is_opening() {
+        let mut machine = present();
+        machine.command(Command::Apply(plain(&[SHARPEN])));
+        machine.incoming(&Incoming::Ready { counter: 2 });
+        machine.command(Command::Open(Mode::Photo));
+        assert!(introduce(&mut machine).is_empty());
+        machine.response(Response::Enabled(status::OK_PHOTO));
+        assert_eq!(
+            machine.response(Response::Filters(filters())),
+            [Request::ResetStack]
+        );
+        machine.response(Response::StackReset(status::OK));
+        assert_eq!(machine.response(set(SHARPEN, 0)), [Request::Stack]);
+        assert_eq!(machine.state().mode, Mode::Photo);
+    }
+
+    #[test]
+    fn a_finished_style_is_not_repeated_after_a_camera_restart() {
+        let mut machine = opened();
+        machine.command(Command::Apply(plain(&[SHARPEN])));
+        machine.response(Response::StackReset(status::OK));
+        machine.response(set(SHARPEN, 0));
+        machine.incoming(&Incoming::Ready { counter: 2 });
+        assert!(introduce(&mut machine).is_empty());
     }
 
     #[test]

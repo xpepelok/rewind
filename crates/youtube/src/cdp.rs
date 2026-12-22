@@ -1,4 +1,5 @@
 use crate::failure::Failure;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::net::TcpStream;
@@ -62,10 +63,20 @@ fn take(mut value: Value, key: &str) -> Value {
     value.get_mut(key).map_or(Value::Null, Value::take)
 }
 
+#[derive(Serialize)]
+struct Request<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session: Option<&'a str>,
+}
+
 pub struct Connection {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     events: Mailbox,
     next_id: u64,
+    lost: bool,
 }
 
 impl Connection {
@@ -75,6 +86,7 @@ impl Connection {
             socket,
             events: Mailbox::default(),
             next_id: 0,
+            lost: false,
         };
         connection.set_read_timeout(READ_SLICE)?;
         Ok(connection)
@@ -90,6 +102,15 @@ impl Connection {
         }
     }
 
+    pub fn is_alive(&self) -> bool {
+        !self.lost
+    }
+
+    fn lose(&mut self, error: impl std::fmt::Display) -> Failure {
+        self.lost = true;
+        protocol(error)
+    }
+
     pub fn call(
         &mut self,
         session: Option<&str>,
@@ -99,13 +120,16 @@ impl Connection {
     ) -> Result<Value, Failure> {
         self.next_id += 1;
         let id = self.next_id;
-        let mut request = json!({ "id": id, "method": method, "params": params });
-        if let Some(session) = session {
-            request["sessionId"] = json!(session);
-        }
+        let request = serde_json::to_string(&Request {
+            id,
+            method,
+            params: &params,
+            session,
+        })
+        .map_err(protocol)?;
         self.socket
-            .send(Message::Text(request.to_string().into()))
-            .map_err(protocol)?;
+            .send(Message::Text(request.into()))
+            .map_err(|error| self.lose(error))?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -113,7 +137,7 @@ impl Connection {
                 return Err(Failure::Timeout(method.to_string()));
             };
             if message.get("id").and_then(Value::as_u64) != Some(id) {
-                self.file_event(message);
+                self.events.file(message);
                 continue;
             }
             if let Some(error) = message.get("error") {
@@ -125,10 +149,6 @@ impl Connection {
             }
             return Ok(take(message, "result"));
         }
-    }
-
-    fn file_event(&mut self, message: Value) {
-        self.events.file(message);
     }
 
     pub fn discard_events(&mut self, method: &str) {
@@ -147,7 +167,7 @@ impl Connection {
             if message.get("method").and_then(Value::as_str) == Some(method) {
                 return Ok(message);
             }
-            self.file_event(message);
+            self.events.file(message);
         }
     }
 
@@ -166,9 +186,7 @@ impl Connection {
                         .map_err(protocol);
                 }
                 Ok(Message::Close(_)) => {
-                    return Err(Failure::Protocol(
-                        "the browser closed the connection".to_string(),
-                    ));
+                    return Err(self.lose("the browser closed the connection"));
                 }
                 Ok(_) => continue,
                 Err(tungstenite::Error::Io(error))
@@ -179,7 +197,7 @@ impl Connection {
                 {
                     continue;
                 }
-                Err(error) => return Err(protocol(error)),
+                Err(error) => return Err(self.lose(error)),
             }
         }
     }
@@ -748,6 +766,34 @@ mod tests {
             .file(json!({ "method": "Page.fileChooserOpened", "params": { "backendNodeId": 2 } }));
         let fresh = mailbox.take("Page.fileChooserOpened").expect("fresh");
         assert_eq!(fresh["params"]["backendNodeId"], 2);
+    }
+
+    #[test]
+    fn a_request_is_written_exactly_as_the_json_object_it_stands_for() {
+        for (session, params) in [
+            (None, json!({})),
+            (
+                Some("S1"),
+                json!({ "text": "строка \"раз\"\n🎬\u{2028}", "x": 1.5 }),
+            ),
+            (
+                Some("S2"),
+                json!({ "type": "rawKeyDown", "files": ["C:\\a.mp4"], "nested": { "b": 1, "a": null } }),
+            ),
+        ] {
+            let mut expected = json!({ "id": 7, "method": "Page.navigate", "params": params });
+            if let Some(session) = session {
+                expected["sessionId"] = json!(session);
+            }
+            let written = serde_json::to_string(&Request {
+                id: 7,
+                method: "Page.navigate",
+                params: &params,
+                session,
+            })
+            .expect("json");
+            assert_eq!(written, expected.to_string());
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ fn with_extension(mut path: PathBuf) -> PathBuf {
 fn png_of(frame: Frame) -> Result<Vec<u8>, String> {
     let (width, height) = (frame.width, frame.height);
     let mut pixels = frame.pixels;
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = u8::MAX;
     }
@@ -215,10 +215,12 @@ impl Editor {
     ) -> Option<AnyElement> {
         let at = self.frame_menu?.at;
         Some(menu::context_menu(
-            "frame-menu",
-            MENU_KEY,
-            at,
-            entries(),
+            menu::Menu {
+                id: "frame-menu",
+                key: MENU_KEY,
+                at,
+                entries: entries(),
+            },
             |editor: &mut Self, action, window, cx| editor.run_frame(action, window, cx),
             |editor: &mut Self, event: &MouseDownEvent, window, cx| {
                 if !editor.reopens(event) {

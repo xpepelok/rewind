@@ -58,16 +58,26 @@ pub fn opening_corner(at: Point<Pixels>, menu: Size<Pixels>, viewport: Size<Pixe
 
 type Pick<V, A> = Rc<dyn Fn(&mut V, A, &mut Window, &mut Context<V>)>;
 
+pub struct Menu<A> {
+    pub id: &'static str,
+    pub key: Key,
+    pub at: Point<Pixels>,
+    pub entries: Vec<Entry<A>>,
+}
+
 pub fn context_menu<V: 'static, A: Copy + 'static>(
-    id: &'static str,
-    key: Key,
-    at: Point<Pixels>,
-    entries: Vec<Entry<A>>,
+    menu: Menu<A>,
     pick: impl Fn(&mut V, A, &mut Window, &mut Context<V>) + 'static,
     dismiss: impl Fn(&mut V, &MouseDownEvent, &mut Window, &mut Context<V>) + 'static,
     window: &Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    let Menu {
+        id,
+        key,
+        at,
+        entries,
+    } = menu;
     let p = cx.palette();
     let shown = motion::value(key, cx);
     let full = size(px(WIDTH), px(height(entries.len())));
