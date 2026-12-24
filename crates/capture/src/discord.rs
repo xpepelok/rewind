@@ -23,11 +23,13 @@ use windows::Win32::System::Com::{BLOB, IAgileObject};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 use crate::error::Result;
+use crate::foreground::image_path;
 
 const NAMES: [&str; 3] = ["discord.exe", "discordptb.exe", "discordcanary.exe"];
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -93,6 +95,54 @@ pub fn processes() -> Vec<(u32, u32, String)> {
 
 pub fn running() -> Option<u32> {
     root(&processes())
+}
+
+fn process_ids() -> Option<Vec<u32>> {
+    let mut ids = vec![0u32; 1024];
+    loop {
+        let mut bytes = 0;
+        let room = size_of_val(ids.as_slice()) as u32;
+        unsafe { K32EnumProcesses(ids.as_mut_ptr(), room, &mut bytes) }
+            .ok()
+            .ok()?;
+        if bytes < room {
+            ids.truncate(bytes as usize / size_of::<u32>());
+            return Some(ids);
+        }
+        ids.resize(ids.len() * 2, 0);
+    }
+}
+
+fn may_be_discord(process: u32) -> bool {
+    image_path(process).is_none_or(|path| {
+        path.file_name()
+            .is_none_or(|name| is_discord(&name.to_string_lossy()))
+    })
+}
+
+#[derive(Default)]
+pub struct Watch {
+    seen: HashSet<u32>,
+}
+
+impl Watch {
+    pub fn search(&mut self) -> Option<u32> {
+        let ids = process_ids();
+        self.may_have_started(ids, may_be_discord)
+            .then(running)
+            .flatten()
+    }
+
+    fn may_have_started(&mut self, ids: Option<Vec<u32>>, suspect: impl Fn(u32) -> bool) -> bool {
+        let Some(ids) = ids else {
+            self.seen.clear();
+            return true;
+        };
+        let first = self.seen.is_empty();
+        let started = first || ids.iter().any(|id| !self.seen.contains(id) && suspect(*id));
+        self.seen = ids.into_iter().collect();
+        started
+    }
 }
 
 pub fn alive(process: u32) -> Option<bool> {
@@ -228,7 +278,7 @@ pub fn client(process: u32, capture: Capture) -> Result<IAudioClient> {
 
 #[cfg(test)]
 mod tests {
-    use super::root;
+    use super::*;
 
     fn list(entries: &[(u32, u32, &str)]) -> Vec<(u32, u32, String)> {
         entries
@@ -287,5 +337,26 @@ mod tests {
     fn an_orphaned_child_still_counts_as_a_root() {
         let processes = list(&[(100, 4, "explorer.exe"), (900, 12345, "Discord.exe")]);
         assert_eq!(root(&processes), Some(900));
+    }
+
+    #[test]
+    fn only_new_processes_are_looked_at_and_a_suspect_starts_a_search() {
+        let mut watch = Watch::default();
+        assert!(watch.may_have_started(Some(vec![1, 2]), |_| false));
+        assert!(!watch.may_have_started(Some(vec![1, 2]), |_| true));
+        assert!(!watch.may_have_started(Some(vec![1, 2, 3]), |id| id != 3));
+        assert!(watch.may_have_started(Some(vec![1, 2, 3, 4]), |id| id == 4));
+        assert!(!watch.may_have_started(Some(vec![1, 2, 3]), |_| true));
+        assert!(watch.may_have_started(Some(vec![1, 2, 3, 4]), |id| id == 4));
+        assert!(watch.may_have_started(None, |_| false));
+        assert!(watch.may_have_started(Some(vec![1, 2, 3, 4]), |_| false));
+    }
+
+    #[test]
+    fn the_list_of_ids_has_this_process_and_its_name_is_read() {
+        let own = std::process::id();
+        assert!(process_ids().unwrap().contains(&own));
+        assert!(!may_be_discord(own));
+        assert!(may_be_discord(u32::MAX - 1));
     }
 }

@@ -264,6 +264,8 @@ pub struct Rewind {
     replay_watch: ReplayWatch,
     toast_seq: u64,
     apply_task: Option<Task<()>>,
+    trim_task: Option<Task<()>>,
+    overlay_open: bool,
     pub youtube: YouTube,
     pub replaced: bool,
     pub replacement_busy: bool,
@@ -301,6 +303,7 @@ impl EventEmitter<UiEvent> for Rewind {}
 
 const AREA: &str = "app";
 const HEALTH_EVERY: u32 = 10;
+const TRIM_DELAY: Duration = Duration::from_secs(20);
 static HEALTH_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn describe_system() {
@@ -451,6 +454,8 @@ impl Rewind {
             replay_watch: ReplayWatch::default(),
             toast_seq: 0,
             apply_task: None,
+            trim_task: None,
+            overlay_open: false,
             youtube,
             replaced: system::is_installed(),
             replacement_busy: false,
@@ -502,6 +507,7 @@ impl Rewind {
         rewind.pump_uploads(cx);
         rewind.request_gallery_scan(None, Duration::ZERO, cx);
         rewind.probe_av1(cx);
+        rewind.trim_later(cx);
         rewind.start_update_watch(cx);
         rewind
     }
@@ -1680,7 +1686,25 @@ impl Rewind {
         cx.notify();
     }
 
+    pub fn set_overlay_open(&mut self, open: bool) {
+        self.overlay_open = open;
+        self.trim_task = None;
+    }
+
+    fn trim_later(&mut self, cx: &mut Context<Self>) {
+        if self.overlay_open {
+            return;
+        }
+        self.trim_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(TRIM_DELAY).await;
+            cx.background_executor()
+                .spawn(async { system::trim_memory() })
+                .await;
+        }));
+    }
+
     fn after_save(&mut self, cx: &mut Context<Self>) {
+        self.trim_later(cx);
         let files = &self.settings.files;
         let limit = files
             .disk_limit

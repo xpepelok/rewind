@@ -490,6 +490,8 @@ impl Overlay {
             return;
         }
         self.open = true;
+        self.state
+            .update(cx, |rewind, _| rewind.set_overlay_open(true));
         if let Some(full) = self.full.take() {
             platform::window::unfold(window, full, cx);
         }
@@ -511,6 +513,8 @@ impl Overlay {
             return;
         }
         self.open = false;
+        self.state
+            .update(cx, |rewind, _| rewind.set_overlay_open(false));
         if self.stack.last() == Some(&Page::Summary) {
             self.state
                 .update(cx, |rewind, cx| rewind.discard_moments(cx));

@@ -2083,13 +2083,13 @@ mod tests {
             if index % 61 == 60 {
                 let over = index % 10 == 9;
                 let clip = shared.take(|ring| ring.snapshot(LONG), over).unwrap();
-                let newest = clip.video.last().unwrap().pts;
+                let newest = clip.video.back().unwrap().pts;
                 assert_eq!(newest, index * STEP);
                 assert!(clip.start >= start);
                 for (frame, at) in clip.video.iter().zip(clip.start / STEP..) {
                     assert_eq!(frame.pts, at * STEP);
                     let mut data = vec![0; frame.size()];
-                    clip.fill(frame, &mut data).unwrap();
+                    clip.fill(&frame, &mut data).unwrap();
                     assert_eq!(data, body(at));
                 }
                 if over {
@@ -2149,6 +2149,110 @@ mod tests {
             .map(|output| matches!(output, Output::Format(known) if known == format))
             .collect();
         assert_eq!(seen, [true, false, false]);
+    }
+
+    #[test]
+    #[ignore = "needs a gpu encoder"]
+    fn reused_textures_keep_every_picture_apart() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        const FRAMES: i64 = 240;
+        const RATE: i64 = 120;
+        let shade = |index: i64| 30 + index * 67 % 190;
+        let _runtime = Runtime::enter().unwrap();
+        let gpu = Gpu::open(None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let shared = bench(root.path(), true);
+        let store = {
+            let shared = shared.clone();
+            thread::spawn(move || store_loop(&shared))
+        };
+        let size = (2560, 1440);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut source = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut source)) }.unwrap();
+        let source = source.unwrap();
+        let mut view = None;
+        unsafe {
+            gpu.device
+                .CreateRenderTargetView(&source, None, Some(&mut view))
+        }
+        .unwrap();
+        let view = view.unwrap();
+        let mut converter =
+            Converter::new(&gpu.device, &gpu.context, size, size, RATE as u32).unwrap();
+        {
+            let mut encoder = Encoder::new(
+                &gpu.device,
+                gpu.luid,
+                VideoCodec::H264,
+                size,
+                RATE as u32,
+                60_000_000,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut sink = |output| shared.deliver(output);
+            for index in 0..FRAMES {
+                let level = shade(index) as f32 / 255.0;
+                unsafe {
+                    gpu.context
+                        .ClearRenderTargetView(&view, &[level, level, level, 1.0])
+                };
+                let texture = converter.convert(&source).unwrap();
+                let pts = index * HNS_PER_SECOND / RATE;
+                while !encoder
+                    .encode(&texture, pts, index == 0, &mut sink)
+                    .unwrap()
+                {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+            }
+            while !encoder.settled() {
+                assert!(Instant::now() < deadline);
+                encoder.poll(&mut sink).unwrap();
+                thread::sleep(ENCODER_POLL);
+            }
+            *shared.video_format.lock() = encoder.format();
+        }
+        shared.inbox.close();
+        store.join().unwrap();
+        println!("textures in use {}", converter.pool_size());
+        let clip = shared.ring.lock().snapshot(LONG).unwrap();
+        assert_eq!(clip.video.len(), FRAMES as usize);
+        let path = root.path().join("shades.mp4");
+        write_snapshot(&shared, &path, Some(clip)).unwrap();
+        let _media = rewind_media::Runtime::enter().unwrap();
+        let picked = (0..FRAMES).step_by(11);
+        for index in picked {
+            let moment = Duration::from_nanos((index * 2 + 1) as u64 * 500_000_000 / RATE as u64);
+            let frame = rewind_media::frame_at(&path, moment).unwrap();
+            let middle = frame.pixels.len() / 8 * 4 + 1;
+            let seen = i64::from(frame.pixels[middle]);
+            assert!(
+                (seen - shade(index)).abs() <= 6,
+                "frame {index} shows {seen}, expected {}",
+                shade(index)
+            );
+        }
     }
 
     #[test]

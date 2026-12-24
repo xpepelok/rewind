@@ -629,12 +629,12 @@ const fn searches(known: bool, check: u32) -> bool {
     check.is_multiple_of(every)
 }
 
-fn discord_now(known: Option<u32>, check: u32) -> Option<u32> {
-    let alive = known.and_then(discord::alive);
-    if alive == Some(false)
-        || alive.is_none() && known.is_some()
-        || searches(known.is_some(), check)
-    {
+fn discord_now(known: Option<u32>, check: u32, watch: &mut discord::Watch) -> Option<u32> {
+    let due = searches(known.is_some(), check);
+    let Some(process) = known else {
+        return due.then(|| watch.search()).flatten();
+    };
+    if due || discord::alive(process) != Some(true) {
         discord::running()
     } else {
         known
@@ -724,6 +724,7 @@ pub fn run(
     let mut mic = Vec::with_capacity(4096);
     let mut speech = Vec::with_capacity(4096);
     let mut ticks = 0u32;
+    let mut watch = discord::Watch::default();
     let mut batch = Vec::new();
 
     while active() {
@@ -731,7 +732,7 @@ pub fn run(
         ticks = ticks.wrapping_add(1);
         let mut reopen = false;
         if separate && ticks.is_multiple_of(DISCORD_CHECK_TICKS) {
-            let current = discord_now(discord, ticks / DISCORD_CHECK_TICKS);
+            let current = discord_now(discord, ticks / DISCORD_CHECK_TICKS, &mut watch);
             if current != discord {
                 trace!(
                     AREA,

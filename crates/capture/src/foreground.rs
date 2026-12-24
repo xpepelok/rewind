@@ -123,7 +123,7 @@ fn owner() -> Option<Owner> {
     image_path(process_id).map(Owner::Other)
 }
 
-fn image_path(process_id: u32) -> Option<PathBuf> {
+pub fn image_path(process_id: u32) -> Option<PathBuf> {
     let process =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
     let mut buffer = [0u16; PATH_CAPACITY];

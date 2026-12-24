@@ -218,31 +218,32 @@ fn produce(clip: &Clip, layout: &Layout, mut emit: impl FnMut(Result<Prepared>) 
             false
         }
     };
-    let mut cursors = vec![0usize; clip.audio.len()];
-    for (position, frame) in clip.video.iter().enumerate() {
-        for (index, (track, cursor)) in clip.audio.iter().zip(cursors.iter_mut()).enumerate() {
-            while let Some(sound) = track.get(*cursor).filter(|sound| sound.pts <= frame.pts) {
-                if !send(Track::Audio(index), sound, sound.duration()) {
+    let mut tracks: Vec<_> = clip
+        .audio
+        .iter()
+        .map(|track| track.iter().peekable())
+        .collect();
+    let mut frames = clip.video.iter().peekable();
+    while let Some(frame) = frames.next() {
+        for (index, track) in tracks.iter_mut().enumerate() {
+            while let Some(sound) = track.next_if(|sound| sound.pts <= frame.pts) {
+                if !send(Track::Audio(index), &sound, sound.duration()) {
                     return;
                 }
-                *cursor += 1;
             }
         }
-        let duration = match clip.video.get(position + 1) {
+        let duration = match frames.peek() {
             Some(next) if next.pts > frame.pts => next.pts - frame.pts,
             Some(_) => frame.duration(),
             None => clip.end - frame.pts,
         };
-        if !send(Track::Video, frame, duration) {
+        if !send(Track::Video, &frame, duration) {
             return;
         }
     }
-    for (index, (track, cursor)) in clip.audio.iter().zip(cursors).enumerate() {
-        for sound in track[cursor..]
-            .iter()
-            .take_while(|sound| sound.pts <= clip.end)
-        {
-            if !send(Track::Audio(index), sound, sound.duration()) {
+    for (index, track) in tracks.into_iter().enumerate() {
+        for sound in track.take_while(|sound| sound.pts <= clip.end) {
+            if !send(Track::Audio(index), &sound, sound.duration()) {
                 return;
             }
         }

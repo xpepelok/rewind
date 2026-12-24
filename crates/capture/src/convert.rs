@@ -14,11 +14,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
-use windows::core::Interface;
+use windows::core::{IUnknown_Vtbl, Interface};
 
 use crate::error::{CaptureError, Result};
 
-const POOL_SIZE: usize = 8;
+const POOL_START: usize = 4;
+const POOL_LIMIT: usize = 8;
 const INPUT_CACHE: usize = 8;
 
 pub fn fit(source: (u32, u32), height: Option<u32>) -> (u32, u32) {
@@ -30,12 +31,46 @@ pub fn fit(source: (u32, u32), height: Option<u32>) -> (u32, u32) {
     (even(width), even(height))
 }
 
+struct Slot {
+    texture: ID3D11Texture2D,
+    view: ID3D11VideoProcessorOutputView,
+    idle: u32,
+}
+
+impl Slot {
+    fn free(&self) -> bool {
+        references(&self.texture) <= self.idle
+    }
+}
+
+fn references(texture: &ID3D11Texture2D) -> u32 {
+    let raw = texture.as_raw();
+    unsafe {
+        let vtable = *(raw as *const *const IUnknown_Vtbl);
+        ((*vtable).AddRef)(raw);
+        ((*vtable).Release)(raw)
+    }
+}
+
+fn pick(free: &[bool], next: usize) -> Option<usize> {
+    let count = free.len();
+    if count < POOL_START {
+        return None;
+    }
+    (0..count)
+        .map(|step| (next + step) % count)
+        .find(|index| free[*index])
+        .or((count >= POOL_LIMIT).then_some(next % count))
+}
+
 pub struct Converter {
+    device: ID3D11Device,
     video: ID3D11VideoContext1,
     video_device: ID3D11VideoDevice,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    target: (u32, u32),
+    pool: Vec<Slot>,
     inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     next: usize,
 }
@@ -83,49 +118,14 @@ impl Converter {
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             );
         }
-        let texture_desc = D3D11_TEXTURE2D_DESC {
-            Width: target.0,
-            Height: target.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut pool = Vec::with_capacity(POOL_SIZE);
-        for _ in 0..POOL_SIZE {
-            let mut texture = None;
-            unsafe { device.CreateTexture2D(&texture_desc, None, Some(&mut texture)) }?;
-            let texture = texture.ok_or(CaptureError::NoOutput)?;
-            let mut view = None;
-            unsafe {
-                video_device.CreateVideoProcessorOutputView(
-                    &texture,
-                    &enumerator,
-                    &view_desc,
-                    Some(&mut view),
-                )
-            }?;
-            pool.push((texture, view.ok_or(CaptureError::NoOutput)?));
-        }
         Ok(Self {
+            device: device.clone(),
             video,
             video_device,
             enumerator,
             processor,
-            pool,
+            target,
+            pool: Vec::new(),
             inputs: Vec::with_capacity(INPUT_CACHE),
             next: 0,
         })
@@ -166,10 +166,78 @@ impl Converter {
         Ok(view)
     }
 
+    fn create_slot(&self) -> Result<Slot> {
+        let texture_desc = D3D11_TEXTURE2D_DESC {
+            Width: self.target.0,
+            Height: self.target.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut texture = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&texture_desc, None, Some(&mut texture))
+        }?;
+        let texture = texture.ok_or(CaptureError::NoOutput)?;
+        let mut view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorOutputView(
+                &texture,
+                &self.enumerator,
+                &view_desc,
+                Some(&mut view),
+            )
+        }?;
+        let view = view.ok_or(CaptureError::NoOutput)?;
+        let idle = references(&texture);
+        Ok(Slot {
+            texture,
+            view,
+            idle,
+        })
+    }
+
+    fn slot(&mut self) -> Result<usize> {
+        let free: Vec<bool> = self.pool.iter().map(Slot::free).collect();
+        let index = match pick(&free, self.next) {
+            Some(index) => index,
+            None => match self.create_slot() {
+                Ok(slot) => {
+                    self.pool.push(slot);
+                    self.pool.len() - 1
+                }
+                Err(_) if self.pool.len() >= POOL_START => self.next % self.pool.len(),
+                Err(error) => return Err(error),
+            },
+        };
+        self.next = index + 1;
+        Ok(index)
+    }
+
+    #[cfg(test)]
+    pub fn pool_size(&self) -> usize {
+        self.pool.len()
+    }
+
     pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         let input = self.input_view(source)?;
-        let (texture, output) = &self.pool[self.next];
-        self.next = (self.next + 1) % self.pool.len();
+        let index = self.slot()?;
+        let Slot { texture, view, .. } = &self.pool[index];
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(input)),
@@ -177,7 +245,7 @@ impl Converter {
         };
         let result = unsafe {
             self.video
-                .VideoProcessorBlt(&self.processor, output, 0, std::slice::from_ref(&stream))
+                .VideoProcessorBlt(&self.processor, view, 0, std::slice::from_ref(&stream))
         };
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
         result?;
@@ -187,7 +255,18 @@ impl Converter {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{POOL_LIMIT, POOL_START, fit, pick};
+
+    #[test]
+    fn a_frame_still_in_use_is_never_picked_while_the_pool_can_grow() {
+        assert_eq!(pick(&[true; POOL_START - 1], 0), None);
+        assert_eq!(pick(&[true; POOL_START], POOL_START), Some(0));
+        assert_eq!(pick(&[false, false, true, false], 0), Some(2));
+        assert_eq!(pick(&[false, true, true, true], 3), Some(3));
+        assert_eq!(pick(&[false; POOL_START], 1), None);
+        assert_eq!(pick(&[false; POOL_LIMIT], 5), Some(5));
+        assert_eq!(pick(&[false; POOL_LIMIT], POOL_LIMIT), Some(0));
+    }
 
     #[test]
     fn native_keeps_size_even() {

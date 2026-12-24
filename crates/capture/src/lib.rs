@@ -1,5 +1,6 @@
 mod error;
 mod format;
+mod reel;
 mod ring;
 
 #[cfg(windows)]

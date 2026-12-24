@@ -57,7 +57,7 @@ pub struct Encoder {
     provides_samples: bool,
     output_size: u32,
     frame_duration: i64,
-    inputs: std::collections::VecDeque<i64>,
+    inputs: std::collections::VecDeque<(i64, ID3D11Texture2D)>,
     format: VideoFormat,
     announced: bool,
     pub name: String,
@@ -274,7 +274,7 @@ impl Encoder {
         if self.inputs.len() >= PENDING_PTS {
             self.inputs.pop_front();
         }
-        self.inputs.push_back(pts);
+        self.inputs.push_back((pts, texture.clone()));
         if self.events.is_some() {
             self.pending_input -= 1;
         } else {
@@ -375,7 +375,7 @@ impl Encoder {
 
     fn packet(&mut self, sample: &IMFSample) -> Result<Packet> {
         let reported = unsafe { sample.GetSampleTime() }?;
-        let pts = self.inputs.pop_front().unwrap_or(reported);
+        let pts = self.inputs.pop_front().map_or(reported, |(pts, _)| pts);
         let duration = unsafe { sample.GetSampleDuration() }.unwrap_or(self.frame_duration);
         let keyframe = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
