@@ -21,7 +21,7 @@ use windows::Win32::System::Services::{
     OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
     SERVICE_CONTROL_STOP, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS,
-    SERVICE_STOP, StartServiceW,
+    SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
@@ -271,9 +271,10 @@ fn set_service_start(service: &Service, start: u32) -> io::Result<()> {
 
 fn stop_service(service: &Service) {
     let mut status = SERVICE_STATUS::default();
-    let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
     for _ in 0..STOP_ATTEMPTS {
-        if !service_running(service) {
+        let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
+        let known = unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok();
+        if !known || status.dwCurrentState == SERVICE_STOPPED {
             break;
         }
         std::thread::sleep(STOP_WAIT);
@@ -461,6 +462,104 @@ fn backup_service() -> io::Result<()> {
     )
 }
 
+fn redirect(target: &Path) -> String {
+    format!("\"{}\" {NVIDIA_FLAG}", target.display())
+}
+
+fn merged_tasks(saved: Option<&str>, found: &[String]) -> Vec<String> {
+    let mut tasks: Vec<String> = saved
+        .unwrap_or_default()
+        .lines()
+        .filter(|task| !task.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for task in found {
+        if !tasks.contains(task) {
+            tasks.push(task.clone());
+        }
+    }
+    tasks
+}
+
+fn take_over(target: &Path) -> io::Result<()> {
+    backup_service()?;
+    if let Some((_manager, service)) = open_service(
+        SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+    )? {
+        set_service_start(&service, START_DISABLED)?;
+        stop_service(&service);
+    }
+
+    let found = nvidia_tasks();
+    for task in &found {
+        set_task(task, false);
+    }
+    let saved = get_string(HKEY_LOCAL_MACHINE, STATE_KEY, TASKS_VALUE);
+    set_string(
+        HKEY_LOCAL_MACHINE,
+        STATE_KEY,
+        TASKS_VALUE,
+        &merged_tasks(saved.as_deref(), &found).join("\n"),
+    )?;
+
+    for image in REDIRECTED {
+        set_string(
+            HKEY_LOCAL_MACHINE,
+            &format!("{IFEO_KEY}\\{image}"),
+            DEBUGGER_VALUE,
+            &redirect(target),
+        )?;
+    }
+    stop_nvidia_leftovers();
+    Ok(())
+}
+
+fn nvidia_returned(start: Option<u32>, redirected: bool, helper_running: bool) -> bool {
+    start.is_some_and(|start| start != START_DISABLED) || !redirected || helper_running
+}
+
+fn is_nvidia_setup(image: &str) -> bool {
+    let image = image.to_ascii_lowercase();
+    let (folder, name) = image.rsplit_once('\\').unwrap_or(("", &image));
+    name == "setup.exe" && folder.contains("nvidia")
+}
+
+pub fn reclaim() -> io::Result<bool> {
+    if !is_installed() || !running_installed_copy() || !is_admin() {
+        return Ok(false);
+    }
+    let target = install_dir().join(EXE_NAME);
+    let expected = redirect(&target);
+    let redirected = REDIRECTED.iter().all(|image| {
+        get_string(
+            HKEY_LOCAL_MACHINE,
+            &format!("{IFEO_KEY}\\{image}"),
+            DEBUGGER_VALUE,
+        )
+        .is_some_and(|debugger| debugger.eq_ignore_ascii_case(&expected))
+    });
+    let processes = processes();
+    let running = |wanted: &str| {
+        processes
+            .iter()
+            .any(|(_, _, name)| name.eq_ignore_ascii_case(wanted))
+    };
+    let start = get_dword(HKEY_LOCAL_MACHINE, SERVICE_KEY, "Start");
+    if !nvidia_returned(start, redirected, running(NVIDIA_HELPER)) {
+        return Ok(false);
+    }
+    let updating = processes
+        .iter()
+        .filter(|(_, _, name)| name.eq_ignore_ascii_case("setup.exe"))
+        .filter_map(|(pid, _, _)| rewind_capture::image_path(*pid))
+        .any(|image| is_nvidia_setup(&image.to_string_lossy()));
+    if updating {
+        return Ok(false);
+    }
+    take_over(&target)?;
+    Ok(true)
+}
+
 pub fn install() -> io::Result<()> {
     let directory = install_dir();
     std::fs::create_dir_all(&directory)?;
@@ -476,36 +575,7 @@ pub fn install() -> io::Result<()> {
     }
     let launch = format!("\"{}\"", target.display());
 
-    backup_service()?;
-    if let Some((_manager, service)) = open_service(
-        SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
-    )? {
-        set_service_start(&service, START_DISABLED)?;
-        stop_service(&service);
-    }
-
-    if get_string(HKEY_LOCAL_MACHINE, STATE_KEY, TASKS_VALUE).is_none() {
-        let tasks = nvidia_tasks();
-        for task in &tasks {
-            set_task(task, false);
-        }
-        set_string(
-            HKEY_LOCAL_MACHINE,
-            STATE_KEY,
-            TASKS_VALUE,
-            &tasks.join("\n"),
-        )?;
-    }
-
-    for image in REDIRECTED {
-        set_string(
-            HKEY_LOCAL_MACHINE,
-            &format!("{IFEO_KEY}\\{image}"),
-            DEBUGGER_VALUE,
-            &format!("{launch} {NVIDIA_FLAG}"),
-        )?;
-    }
-    stop_nvidia_leftovers();
+    take_over(&target)?;
     register_logon_task(&target)?;
     delete_value(HKEY_CURRENT_USER, RUN_KEY, APP_NAME);
     set_string(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, "DisplayName", APP_NAME)?;
@@ -536,12 +606,13 @@ pub fn install() -> io::Result<()> {
 const EXIT_WAIT_MS: u32 = 5000;
 const LEFTOVER_WAIT_MS: u32 = 2000;
 const NVIDIA_CONTAINER: &str = "nvcontainer.exe";
+const NVIDIA_HELPER: &str = "nvsphelper64.exe";
 const NVIDIA_LEFTOVERS: [&str; 6] = [
     "NVIDIA Overlay.exe",
     "NVIDIA App.exe",
     "NVIDIA Share.exe",
     "NVIDIA Web Helper.exe",
-    "nvsphelper64.exe",
+    NVIDIA_HELPER,
     NVIDIA_CONTAINER,
 ];
 
@@ -553,17 +624,14 @@ fn nvidia_leftover(name: &str, started_by_rewind: bool) -> bool {
         && !(container && started_by_rewind)
 }
 
-fn stop_nvidia_leftovers() {
+fn processes() -> Vec<(u32, u32, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
-    };
 
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return;
+        return Vec::new();
     };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -585,7 +653,15 @@ fn stop_nvidia_leftovers() {
         more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
     let _ = unsafe { CloseHandle(snapshot) };
+    processes
+}
 
+fn stop_nvidia_leftovers() {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    let processes = processes();
     let ours: Vec<u32> = processes
         .iter()
         .filter(|(_, _, name)| name.eq_ignore_ascii_case(EXE_NAME))
@@ -865,6 +941,31 @@ mod tests {
         assert!(!nvidia_leftover("NVDisplay.Container.exe", false));
         assert!(!nvidia_leftover("NVIDIA Broadcast.exe", false));
         assert!(!nvidia_leftover("Rewind.exe", false));
+    }
+
+    #[test]
+    fn nvidia_counts_as_returned_once_anything_of_the_takeover_is_undone() {
+        assert!(!nvidia_returned(Some(START_DISABLED), true, false));
+        assert!(!nvidia_returned(None, true, false));
+        assert!(nvidia_returned(Some(2), true, false));
+        assert!(nvidia_returned(Some(START_DISABLED), false, false));
+        assert!(nvidia_returned(Some(START_DISABLED), true, true));
+    }
+
+    #[test]
+    fn only_the_nvidia_setup_holds_the_takeover_back() {
+        assert!(is_nvidia_setup(r"C:\NVIDIA\DisplayDriver\610.10\setup.exe"));
+        assert!(!is_nvidia_setup(r"C:\Games\Other\setup.exe"));
+        assert!(!is_nvidia_setup(r"C:\NVIDIA\DisplayDriver\other.exe"));
+        assert!(!is_nvidia_setup("setup.exe"));
+    }
+
+    #[test]
+    fn tasks_a_driver_update_added_join_the_saved_ones() {
+        let found = ["b".to_owned(), "c".to_owned()];
+        assert_eq!(merged_tasks(Some("a\nb"), &found), ["a", "b", "c"]);
+        assert_eq!(merged_tasks(Some(""), &found), ["b", "c"]);
+        assert_eq!(merged_tasks(None, &[]), Vec::<String>::new());
     }
 
     #[test]

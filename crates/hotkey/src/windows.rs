@@ -318,3 +318,47 @@ mod catcher_live {
         drop(catcher);
     }
 }
+
+#[cfg(test)]
+mod service_live {
+    use super::*;
+    use std::time::Duration;
+
+    const F24: u16 = 0x87;
+
+    fn taken(events: &mpsc::Receiver<HotkeyEvent>) -> Vec<Command> {
+        match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            HotkeyEvent::Registered { taken } => taken,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a real desktop session"]
+    fn a_taken_hotkey_is_ours_once_the_other_program_lets_go() {
+        let modifiers = rewind_config::Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            win: false,
+        };
+        let bindings = vec![(Command::ToggleOverlay, Hotkey::new(modifiers, F24))];
+        let start = || {
+            let (sender, events) = mpsc::channel();
+            let service = HotkeyService::start(bindings.clone(), move |event| {
+                sender.send(event).ok();
+            })
+            .unwrap();
+            (service, events)
+        };
+        let (other, other_events) = start();
+        assert!(taken(&other_events).is_empty());
+        let (ours, our_events) = start();
+        assert_eq!(taken(&our_events), [Command::ToggleOverlay]);
+        ours.rebind(bindings.clone());
+        assert_eq!(taken(&our_events), [Command::ToggleOverlay]);
+        drop(other);
+        ours.rebind(bindings.clone());
+        assert!(taken(&our_events).is_empty());
+    }
+}

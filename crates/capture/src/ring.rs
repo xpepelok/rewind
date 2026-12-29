@@ -886,7 +886,7 @@ mod tests {
     fn batches_of_any_size_give_the_same_clips_as_single_writes() {
         let directory = tempfile::tempdir().unwrap();
         for seed in 1..=60u64 {
-            let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let capacity = [3_000, 20_000, 3_000_000][seed as usize % 3];
             let largest = [300, 5_000, 1_400_000][seed as usize % 3];
             let spool = (seed % 5 != 0).then_some(directory.path());

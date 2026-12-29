@@ -264,6 +264,7 @@ pub struct Rewind {
     replay_watch: ReplayWatch,
     toast_seq: u64,
     apply_task: Option<Task<()>>,
+    taken_task: Option<Task<()>>,
     trim_task: Option<Task<()>>,
     overlay_open: bool,
     pub youtube: YouTube,
@@ -304,7 +305,17 @@ impl EventEmitter<UiEvent> for Rewind {}
 const AREA: &str = "app";
 const HEALTH_EVERY: u32 = 10;
 const TRIM_DELAY: Duration = Duration::from_secs(20);
+const TAKEN_RETRY: Duration = Duration::from_secs(30);
 static HEALTH_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn reclaim_from_nvidia() {
+    if system::reclaim()
+        .traced(AREA, "turn the NVIDIA overlay off again")
+        .unwrap_or(false)
+    {
+        trace!(AREA, "the NVIDIA overlay was back and is off again");
+    }
+}
 
 fn describe_system() {
     if !rewind_trace::enabled() {
@@ -416,6 +427,7 @@ impl Rewind {
                 }
             },
         ));
+        reclaim_from_nvidia();
         let hotkey_signals = signals.clone();
         let hotkeys = HotkeyService::start(global_hotkeys(&settings), move |event| {
             hotkey_signals.unbounded_send(Signal::Hotkey(event)).ok();
@@ -454,6 +466,7 @@ impl Rewind {
             replay_watch: ReplayWatch::default(),
             toast_seq: 0,
             apply_task: None,
+            taken_task: None,
             trim_task: None,
             overlay_open: false,
             youtube,
@@ -1013,6 +1026,25 @@ impl Rewind {
         }
     }
 
+    fn retry_taken(&mut self, cx: &mut Context<Self>) {
+        if self.taken.is_empty() {
+            self.taken_task = None;
+            return;
+        }
+        self.taken_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TAKEN_RETRY).await;
+            cx.background_executor()
+                .spawn(async { reclaim_from_nvidia() })
+                .await;
+            this.update(cx, |rewind, _| {
+                if rewind.capturing.is_none() {
+                    rewind.rebind();
+                }
+            })
+            .ok();
+        }));
+    }
+
     pub fn begin_capture(&mut self, command: Command, cx: &mut Context<Self>) {
         self.capturing = Some(command);
         let signals = self.signals.clone();
@@ -1078,6 +1110,7 @@ impl Rewind {
                     );
                 }
                 self.taken = taken;
+                self.retry_taken(cx);
                 cx.notify();
             }
             Signal::Recorder(id, event) => self.on_recorder(id, event, cx),
