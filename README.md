@@ -10,11 +10,9 @@ Rewind постоянно хранит последние минуты игры.
 
 <br/>
 
-<a href="https://github.com/xpepelok/rewind/releases"><img src="https://img.shields.io/github/downloads/xpepelok/rewind/total?style=for-the-badge&label=%D1%81%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D0%B9&color=76B900" alt="Количество скачиваний"></a>
-<a href="https://github.com/xpepelok/rewind/releases/latest"><img src="https://img.shields.io/github/v/release/xpepelok/rewind?style=for-the-badge&label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=444" alt="Последняя версия"></a>
-
+<a href="https://github.com/xpepelok/rewind/releases"><img src="https://img.shields.io/github/downloads/xpepelok/rewind/total?style=flat-square&label=%D1%81%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D0%B9&color=76B900" alt="Количество скачиваний"></a>
+<a href="https://github.com/xpepelok/rewind/releases/latest"><img src="https://img.shields.io/github/v/release/xpepelok/rewind?style=flat-square&label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=444" alt="Последняя версия"></a>
 <br/>
-
 <img src="https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D0%B0-Windows%2010%2F11-76B900?style=flat-square" alt="платформа">
 <img src="https://img.shields.io/badge/%D0%BD%D0%B0-Rust-76B900?style=flat-square" alt="Rust">
 <img src="https://img.shields.io/badge/%D0%B8%D0%BD%D1%82%D0%B5%D1%80%D1%84%D0%B5%D0%B9%D1%81-gpui-76B900?style=flat-square" alt="gpui">
